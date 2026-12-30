@@ -194,7 +194,6 @@ def test_delete_forgets_the_set(server):
 @pytest.mark.parametrize("change,field", [
     ({"ready": ["nope"]}, "ready_made"),
     ({"ready": [{"id": "midnight", "key": "k"}]}, "key"),                     # no auth header to send it in
-    ({"ready": [{"id": "bridgebot_kb", "key": "k"}]}, "key"),                 # access policy: server keys only
     ({"apis": [weather(id="Weather")]}, "id"),
     ({"apis": [weather(id="gridscan")]}, "id"),                               # a ready-made API's id
     ({"apis": [weather(id="gridscan_extra")]}, "id"),                         # its tool names would clash
@@ -377,6 +376,26 @@ def test_a_workspace_key_for_a_ready_made_api_is_used_for_that_workspace_only(se
     c.post("/api/chat", json={"message": "tip?", "workspace_apis_version": "v1", "api_key": "k"}, headers=H())
     assert sent and sent[0]["x-project-id"] == GS_WS_KEY
     assert srv._agent.registry.get_client("gridscan").calls == []          # not the server's client
+
+
+def test_a_workspace_knowledge_base_key_keeps_the_workspace_limits(server, monkeypatch):
+    """BridgeBot gives each workspace its own Knowledge Base key. MARS sends it, and still pins every request
+    to the caller's workspace, whatever the model asks for."""
+    srv, c = server
+    srv._agent.add_api("bridgebot_kb", [_tool("bridgebot_kb", "listEntries", "/v1/entries")], FakeClient("bridgebot_kb"),
+                       enabled=True)
+    assert put(c, ready=[{"id": "bridgebot_kb", "key": "ws-kb-key"}], apis=[]).status_code == 200
+    sent = []
+
+    async def fake_send(self, method, url, params, headers, body):
+        sent.append({"params": dict(params or {}), "headers": headers})
+        return httpx.Response(200, json={"items": []}, request=httpx.Request(method, url))
+    monkeypatch.setattr(wa.ApiClient, "_send", fake_send)
+    _model(monkeypatch, [_reply(tool="bridgebot_kb_listEntries", args=json.dumps({"instance_id": WS2})), _reply("done")])
+    c.post("/api/chat", json={"message": "docs?", "workspace_apis_version": "v1", "api_key": "k"}, headers=H())
+    assert sent, "the workspace's key client was not used"
+    assert sent[0]["headers"]["X-API-Key"] == "ws-kb-key"
+    assert sent[0]["params"]["instance_id"] == WS                      # not the other workspace the model asked for
 
 
 def test_workspace_tools_cannot_be_called_directly(server):

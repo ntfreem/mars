@@ -398,7 +398,7 @@ def validate_set(body: Any, registry) -> dict:
         if key:
             if not isinstance(key, str) or len(key) > 4096:
                 raise SetError(api_id, "key", "must be text (at most 4096 characters)")
-            if reg.access or not reg.auth_header_name:
+            if not reg.auth_header_name:
                 raise SetError(api_id, "key", "this API doesn't take a workspace key")
             keys[api_id] = key
 
@@ -532,11 +532,16 @@ class WorkspaceStore:
                 if entry is None or entry.client is None:
                     continue
                 reg = entry.registration
+                # An API with an access policy (the Knowledge Base) keeps it with the workspace's key: every
+                # request is still pinned to the caller's workspace and knowledge classes. The workspace's key
+                # is sent whatever the caller's tier.
                 new.key_clients[api_id] = ApiClient(
                     base_url=reg.base_url, api_key=key, timeout=reg.request_timeout,
                     max_per_minute=reg.max_requests_per_minute, auth_header_name=reg.auth_header_name,
                     auth_header_value_prefix=reg.auth_header_value_prefix, api_id=api_id,
-                    extra_headers=reg.extra_headers, max_log_entries=max_log_entries)
+                    extra_headers=reg.extra_headers, max_log_entries=max_log_entries,
+                    access_policy=reg.access or "",
+                    key_by_tier={t: key for t in ("public", "full")} if reg.access else None)
             old = self._sets.get(workspace)
             self._sets[workspace] = new
         if old:
