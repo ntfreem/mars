@@ -24,7 +24,7 @@ import contextvars
 import litellm
 
 from mars.config import AgentConfig, DEFAULT_INSTRUCTIONS
-from mars import access
+from mars import access, workspace_apis
 from mars.config_file import legacy_config
 from mars.plugins import load_plugins
 from mars.registry import APIRegistry
@@ -41,6 +41,13 @@ _FOLLOW_UP_PATTERNS = re.compile(
     r'what\s+(?:did|does|was|were|is)\s+(?:that|this|it)|'
     r'(?:this|that|the)\s+(?:same|previous|last|above))',
 )
+
+
+CALLER_KEY_REQUIRED = "This server needs the caller's Anthropic key (api_key)"
+
+
+class CallerKeyRequired(Exception):
+    """A chat without the caller's Anthropic key on a server that takes only callers' keys."""
 
 
 # A tool the agent handles itself: in combined (priority-subset) mode it loads an API's full tool set.
@@ -192,6 +199,10 @@ class MarsAgent:
             self.config = legacy_config(self.config)
 
         self._emergent_key = emergent_llm_key or os.environ.get("EMERGENT_LLM_KEY", "")
+        if self.config.require_caller_key:
+            # Only the caller's key (request api_key) is ever used; without one a chat is refused.
+            self.config.anthropic_api_key = ""
+            self._emergent_key = ""
         self._use_emergent = bool(self._emergent_key) and not self.config.anthropic_api_key
 
         # Every API, one or many, is loaded and called through the registry (spec 001: no V1/V2 split).
@@ -270,16 +281,16 @@ class MarsAgent:
         base = self.config.system_prompt or DEFAULT_INSTRUCTIONS
         # With several APIs in play, a list of them; and each API's instructions whenever it is in play.
         parts = []
-        in_play = [a for a in self._registry.api_ids if selected_apis and a in selected_apis]
+        in_play = [a for a in self._known_api_ids() if selected_apis and a in selected_apis]
         if len(in_play) > 1:
             listing = []
             for a in in_play:
-                reg = self._registry.registration(a)
+                reg = self._registration(a)
                 listing.append(f"- **{reg.name if reg else a}** (`{a}_*` tools)" + (f": {reg.description}" if reg and reg.description else ""))
             parts.append("You have these APIs for this question:\n" + "\n".join(listing) +
                          "\n\nUse the ones the question needs. When you use several, combine what they return into one answer.")
-        for api_id in self._registry.api_ids:
-            reg = self._registry.registration(api_id)
+        for api_id in self._known_api_ids():
+            reg = self._registration(api_id)
             if selected_apis and api_id in selected_apis and reg and reg.instructions:
                 parts.append(reg.instructions)
         if parts:
@@ -296,6 +307,40 @@ class MarsAgent:
         ctx_summary = memory.get_context_summary()
         return f"{base}\n\n## Current Session Context\n{ctx_summary}"
 
+    # ---- The APIs of this request: the server's, or its workspace's set (spec 002) ----
+
+    def _known_api_ids(self) -> list[str]:
+        """The configured APIs, or with a workspace set the set's ready-made APIs and its own."""
+        ws = workspace_apis.current.get()
+        if ws is None:
+            return self._registry.api_ids
+        return [a for a in self._registry.api_ids if a in ws.ready_made] + ws.own_ids()
+
+    def _registration(self, api_id: str):
+        ws = workspace_apis.current.get()
+        own = ws.registration(api_id) if ws else None
+        return own or self._registry.registration(api_id)
+
+    def _api_tools(self, api_id: str) -> list[dict]:
+        ws = workspace_apis.current.get()
+        if ws is not None:
+            if api_id in ws.own:
+                return ws.tools(api_id)
+            if api_id not in ws.ready_made:
+                return []
+        return self._registry.get_tools(api_id)
+
+    def _tool_def(self, tool_name: str):
+        """A tool by name: the workspace's own tools first, then the server's (outside the set: none)."""
+        ws = workspace_apis.current.get()
+        if ws is not None:
+            own = ws.tool(tool_name)
+            if own:
+                return own
+            tdef = self._tool_map.get(tool_name)
+            return tdef if tdef and tdef.get("_api_id") in ws.ready_made else None
+        return self._tool_map.get(tool_name)
+
     # ---- Routing (spec 001, section 4) ----
 
     _ROUTE_PROMPT = """Choose which of these APIs are needed to answer the user's message.
@@ -310,10 +355,14 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
     def _candidates(self, acc=None) -> list[str]:
         """The APIs routing chooses from: loaded, allowed for the caller, and not a companion of another such
         API (a companion comes along with its API)."""
-        allowed = [a for a in self._registry.loaded_api_ids() if acc is None or a in acc.apis]
+        ws = workspace_apis.current.get()
+        loaded = self._registry.loaded_api_ids()
+        if ws is not None:
+            loaded = [a for a in loaded if a in ws.ready_made] + ws.own_ids()
+        allowed = [a for a in loaded if acc is None or a in acc.apis]
         companions = set()
         for a in allowed:
-            reg = self._registry.registration(a)
+            reg = self._registration(a)
             companions.update(c for c in (reg.companions if reg else []) if c != a)
         return [a for a in allowed if a not in companions] or allowed
 
@@ -322,7 +371,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         another API's match) say the question may be for it too. Otherwise empty: it's not clear-cut."""
         strong, weak = {}, {}
         for a in candidates:
-            reg = self._registry.registration(a)
+            reg = self._registration(a)
             if not reg:
                 continue
             strong[a] = [m.span() for p in reg.match for m in re.finditer(p, msg, re.IGNORECASE)]
@@ -373,7 +422,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         Unknown ids are dropped; an empty or failed answer means every candidate."""
         lines = []
         for a in candidates:
-            reg = self._registry.registration(a)
+            reg = self._registration(a)
             name, desc = (reg.name, reg.description) if reg else (a, "")
             lines.append(f"- {a}: {name}" + (f" — {desc}" if desc else ""))
         memory = self._context.get_memory(session_id) if self._context.has_session(session_id) else None
@@ -414,10 +463,10 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
     def _shortlisted(self, api_ids) -> list[str]:
         """Of these APIs, those that have a priority_operations shortlist (their full tool set loads on request)."""
         return sorted(a for a in api_ids
-                      if (r := self._registry.registration(a)) and r.priority_operations)
+                      if (r := self._registration(a)) and r.priority_operations)
 
     def _api_summary(self, api_id: str) -> tuple[str, str, str]:
-        reg = self._registry.registration(api_id)
+        reg = self._registration(api_id)
         return (api_id, reg.name if reg else api_id, reg.description if reg else "")
 
     def _with_companion_apis(self, selected: set[str], acc) -> set[str]:
@@ -425,16 +474,16 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         caller may use them."""
         selected = set(selected)
         for api_id in list(selected):
-            reg = self._registry.registration(api_id)
+            reg = self._registration(api_id)
             for c in (reg.companions if reg else []):
-                if self._registry.get_tools(c) and (acc is None or c in acc.apis):
+                if self._api_tools(c) and (acc is None or c in acc.apis):
                     selected.add(c)
         return selected
 
     def _companion_of(self, api_id: str, in_play=None) -> str:
         """The API that brings this one along as a companion (preferring one in play), or the API itself."""
-        owners = [o for o in self._registry.api_ids
-                  if (reg := self._registry.registration(o)) and api_id in reg.companions]
+        owners = [o for o in self._known_api_ids()
+                  if (reg := self._registration(o)) and api_id in reg.companions]
         return next((o for o in owners if in_play and o in in_play), owners[0] if owners else api_id)
 
     def _get_tools_for_apis(self, api_ids: set[str], priority_only: bool = False) -> tuple[list[dict], list[dict]]:
@@ -447,8 +496,8 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         tools = []
         oai_tools = []
         for api_id in api_ids:
-            api_tools = self._registry.get_tools(api_id)
-            reg = self._registry.registration(api_id)
+            api_tools = self._api_tools(api_id)
+            reg = self._registration(api_id)
             if priority_only and reg and reg.priority_operations:
                 priority_ops = set(reg.priority_operations)
                 api_tools = [t for t in api_tools if t.get("_operation_id") in priority_ops]
@@ -523,7 +572,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         at 50,000 characters to protect its context); ``payload`` is the complete API response,
         never truncated, for /raw output; ``call`` describes this call (endpoint, status_code,
         duration_ms, success, api_id)."""
-        tool_def = self._tool_map.get(tool_name)
+        tool_def = self._tool_def(tool_name)
         if not tool_def:
             payload = {"error": True, "message": f"Unknown tool: {tool_name}. It does not exist: use only the tools "
                                                  f"you were given (or {LOAD_MORE_TOOLS}, if offered); never guess names."}
@@ -543,8 +592,11 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
             payload = {"error": True, "message": f"{tool_name} is not available to this caller."}
             call = {"endpoint": tool_name, "status_code": 403, "duration_ms": 0, "success": False, "api_id": api_id}
             return json.dumps(payload), payload, call
-        resolved = self._registry.resolve_tool(tool_name)
-        client = resolved[0] if resolved else self._registry.get_client(api_id)
+        ws = workspace_apis.current.get()
+        client = ws.client_for(api_id) if ws else None
+        if client is None and not (ws and api_id in ws.own):
+            resolved = self._registry.resolve_tool(tool_name)
+            client = resolved[0] if resolved else self._registry.get_client(api_id)
         if client is None:
             payload = {"error": True, "message": f"The {api_id} API is not loaded, so {tool_name} can't be called."}
             call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False, "api_id": api_id}
@@ -581,7 +633,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
 
         # The API's transforms (config: transforms) shape what the model sees; the payload stays as it is.
         shown = payload
-        reg = self._registry.registration(api_id)
+        reg = self._registration(api_id)
         for name in (reg.transforms if reg else []):
             fn = self._transforms.get(name)
             if fn:
@@ -593,6 +645,10 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
             result_text = result_text[:50000] + "\n... (truncated)"
 
         return result_text, payload, call
+
+    def needs_caller_key(self) -> bool:
+        """True when this request has no key to use: the server takes only callers' keys and none was sent."""
+        return self.config.require_caller_key and not request_api_key.get()
 
     async def chat(self, session_id: str, user_message: str) -> dict[str, Any]:
         """
@@ -614,6 +670,8 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
                 "apis_used": list,       # V2: which APIs were consulted
             }
         """
+        if self.needs_caller_key():
+            raise CallerKeyRequired(CALLER_KEY_REQUIRED)
         if not self._initialized:
             await self.initialize()
 
@@ -621,10 +679,10 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         stripped = user_message.strip()
         if stripped.lower() == "/tools":
             lines = []
-            for api_id in self._registry.api_ids:
-                api_tools = self._registry.get_tools(api_id)
-                entry = self._registry.get_api(api_id)
-                name = entry.registration.name if entry else api_id
+            for api_id in self._known_api_ids():
+                api_tools = self._api_tools(api_id)
+                reg = self._registration(api_id)
+                name = reg.name if reg else api_id
                 by_tag: dict[str, list] = {}
                 for t in api_tools:
                     tag = t.get("_tags", ["Other"])[0] if t.get("_tags") else "Other"
@@ -824,7 +882,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
 
                     # A tool outside the shortlist runs if its API is in play; another API's never does (that is
                     # what use_more_apis is for, and it keeps the caller's limits).
-                    tdef = self._tool_map.get(tool_name)
+                    tdef = self._tool_def(tool_name)
                     if tool_name not in active_tool_map and tdef and tdef.get("_api_id") not in selected_apis:
                         how = f" Call {USE_MORE_APIS} first." if tdef.get("_api_id") in more_apis else ""
                         payload = {"error": True, "message": f"{tool_name} is not available for this question.{how}"}
@@ -848,7 +906,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
                         used_routed.add(self._companion_of(api_id, selected_apis))
                         memory.last_apis = sorted(used_routed)
                         # Knowledge entries (config: transforms: [evidence]) are remembered and attributed
-                        reg = self._registry.registration(api_id)
+                        reg = self._registration(api_id)
                         if reg and "evidence" in reg.transforms:
                             if isinstance(payload, dict):
                                 self._remember_kb_references(memory, tool_name, payload)

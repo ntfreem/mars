@@ -142,6 +142,18 @@ uvicorn mars.server:app --host 0.0.0.0 --port 8099
 - The key travels in a header, so use HTTPS (a reverse proxy such as nginx or Caddy) on any
   network you don't control.
 
+### In a container
+
+```bash
+cd mars
+docker build -t mars .
+docker run --rm -p 127.0.0.1:8099:8099 -e MARS_CONFIG=config/weather.yaml -e ANTHROPIC_API_KEY=... mars
+```
+
+The image runs as a non-root user and has a health check on `/api/health`. Pass settings with `-e`
+or `--env-file`; the image contains no `.env`. BridgeBot's `docker-compose.yml` builds it as the
+`mars` service, with `MARS_REQUIRE_CALLER_KEY=true` and its own callers file.
+
 ## 5. Or run the terminal chat
 
 ```bash
