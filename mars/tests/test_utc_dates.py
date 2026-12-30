@@ -29,8 +29,7 @@ class FakeAPI:
 
 def _agent(data):
     a = MarsAgent(anthropic_api_key="test", gridscan_api_key="test")
-    a._api = FakeAPI(data)
-    a._tool_map = {"address_txs": {"name": "address_txs"}}
+    a.add_api("gridscan", [{"name": "address_txs"}], FakeAPI(data))
     return a
 
 

@@ -57,11 +57,7 @@ def _completion_script():
 
 def _agent():
     a = MarsAgent(anthropic_api_key="test", gridscan_api_key="test")
-    a._api = FakeAPI()
-    a._tools = [TOOL]
-    a._tool_map = {"metadata_txs": TOOL}
-    a._tools_openai_format = [{"type": "function", "function": {"name": "metadata_txs", "description": "d", "parameters": TOOL["input_schema"]}}]
-    a._initialized = True
+    a.add_api("gridscan", [TOOL], FakeAPI())
     return a
 
 

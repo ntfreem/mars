@@ -207,17 +207,8 @@ class MarsAgent:
         self._emergent_key = emergent_llm_key or os.environ.get("EMERGENT_LLM_KEY", "")
         self._use_emergent = bool(self._emergent_key) and not self.config.anthropic_api_key
 
-        # V2: Multi-API registry
+        # Every API, one or many, is loaded and called through the registry (spec 001: no V1/V2 split).
         self._registry = APIRegistry(self.config)
-
-        # V1 compat: single API client (used when registry isn't initialized)
-        self._api = ApiClient(
-            base_url=self.config.gridscan_base_url,
-            api_key=self.config.gridscan_api_key,
-            timeout=self.config.request_timeout,
-            max_per_minute=self.config.max_requests_per_minute,
-            max_log_entries=self.config.max_call_log_entries,
-        )
         self._context = ConversationContext(
             max_messages=self.config.max_context_messages,
             session_ttl_seconds=self.config.session_ttl_seconds,
@@ -227,7 +218,6 @@ class MarsAgent:
         self._tools_openai_format: list[dict] = []
         self._tools_anthropic_format: list[dict] = []
         self._tool_map: dict[str, dict] = {}
-        self._v2_mode = False  # True when multi-API registry is active
         self._initialized = False
         self._init_lock = asyncio.Lock()
 
@@ -241,42 +231,35 @@ class MarsAgent:
                 await self._load_tools()
 
     async def _load_tools(self):
-        # V2: Try multi-API registry first
-        try:
-            summary = await self._registry.initialize()
-            total_tools = sum(e["tools_loaded"] for e in summary.values())
-            # Multi-API mode only when at least two APIs really loaded tools: an API that failed to
-            # load would otherwise be routed to with no tools to call.
-            # Midnight's single redemption tool only joins a multi-API setup; it does not make one.
-            if sum(1 for k, e in summary.items() if k in CORE_APIS and e["tools_loaded"] > 0) > 1:
-                # Multi-API mode active
-                self._v2_mode = True
-                self._tools = self._registry.all_tools
-                self._tool_map = {t["name"]: t for t in self._tools}
-                self._rebuild_tool_formats(self._tools)
-                logger.info(f"V2 mode: {len(summary)} APIs, {len(self._tools)} total tools")
-                for api_id, info in summary.items():
-                    logger.info(f"  {api_id}: {info['tools_loaded']} tools, spec={info['spec_source']}")
-                self._initialized = True
-                return
-        except Exception as e:
-            logger.warning(f"V2 registry init failed ({e}), falling back to V1 single-API mode")
+        summary = await self._registry.initialize()
+        self._sync_tools()
+        self._initialized = True
+        backend = "emergent/litellm" if self._use_emergent else "anthropic SDK"
+        loaded = ", ".join(f"{a} ({e['tools_loaded']})" for a, e in summary.items()) or "none"
+        logger.info(f"Loaded {len(self._tools)} tools from {loaded} | LLM backend: {backend}")
+        for api_id, info in self._registry.unavailable.items():
+            logger.info(f"  {api_id} not loaded: {info['reason']}")
 
-        # V1 fallback: single Gridscan API
-        logger.info(f"Loading OpenAPI spec from {self.config.openapi_spec_url}")
-        spec = await asyncio.to_thread(load_openapi_spec, self.config.openapi_spec_url)
-
-        self._tools = build_tool_definitions(
-            spec,
-            excluded_operations=self.config.excluded_endpoints,
-            included_tags=self.config.included_tags,
-        )
+    def _sync_tools(self):
+        """Take the tool list from the registry (after loading, or after add_api)."""
+        self._tools = self._registry.all_tools
         self._tool_map = {t["name"]: t for t in self._tools}
         self._rebuild_tool_formats(self._tools)
 
+    def add_api(self, api_id: str, tools: list[dict], client, name: str = "") -> None:
+        """Add an API from ready-made tool definitions and a client (anything with ``call_tool``), without
+        an OpenAPI description: for embedding MARS with your own client, and for tests."""
+        self._registry.add_api(api_id, tools, client, name)
+        self._sync_tools()
         self._initialized = True
-        backend = "emergent/litellm" if self._use_emergent else "anthropic SDK"
-        logger.info(f"V1 mode: Loaded {len(self._tools)} tools | LLM backend: {backend}")
+
+    def _core_loaded(self) -> set[str]:
+        """The main Cardano APIs (gridscan, cardano_kb) that loaded tools."""
+        return set(self._registry.loaded_api_ids()) & CORE_APIS
+
+    def _multi_core(self) -> bool:
+        """Both main APIs loaded: routing between them, the combined prompt and tool shortlists apply."""
+        return len(self._core_loaded()) > 1
 
     def _rebuild_tool_formats(self, tools: list[dict]):
         """Build OpenAI and Anthropic format tool lists from internal tool defs."""
@@ -300,22 +283,22 @@ class MarsAgent:
     def _build_system_prompt(self, session_id: str, selected_apis: set[str] | None = None,
                             priority_mode: bool = False) -> str:
         base = self.config.system_prompt
-        # V2: Add routing preamble and KB instructions when multi-API
-        if self._v2_mode:
-            preamble = ROUTING_PREAMBLE
-            if selected_apis and "cardano_kb" in selected_apis:
-                preamble += CARDANO_KB_INSTRUCTIONS
-            if selected_apis and "midnight" in selected_apis:
-                preamble += MIDNIGHT_INSTRUCTIONS
+        # The routing preamble only when both main APIs are loaded; each API's instructions whenever it is in play.
+        preamble = ROUTING_PREAMBLE if self._multi_core() else ""
+        if selected_apis and "cardano_kb" in selected_apis:
+            preamble += CARDANO_KB_INSTRUCTIONS
+        if selected_apis and "midnight" in selected_apis:
+            preamble += MIDNIGHT_INSTRUCTIONS
+        if preamble:
             base = preamble + "\n\n" + base
-            # Tool hierarchy note: when using priority subset, tell the model more are available
-            if priority_mode:
-                base += (
-                    "\n\nNOTE: You are currently seeing a focused subset of the most commonly needed tools "
-                    f"from both Gridscan and the Cardano Knowledge Base. If the operation you need is not in "
-                    f"the list, call {LOAD_MORE_TOOLS} with the API's id first; its full tool set is then "
-                    f"available. Never call a tool that is not in your list."
-                )
+        # Tool hierarchy note: when using priority subset, tell the model more are available
+        if priority_mode:
+            base += (
+                "\n\nNOTE: You are currently seeing a focused subset of the most commonly needed tools "
+                f"from both Gridscan and the Cardano Knowledge Base. If the operation you need is not in "
+                f"the list, call {LOAD_MORE_TOOLS} with the API's id first; its full tool set is then "
+                f"available. Never call a tool that is not in your list."
+            )
         memory = self._context.get_memory(session_id)
         ctx_summary = memory.get_context_summary()
         return f"{base}\n\n## Current Session Context\n{ctx_summary}"
@@ -464,17 +447,20 @@ Reply with ONLY the category name, nothing else."""
 
         Returns a set of api_ids: {'gridscan'}, {'cardano_kb'}, or {'gridscan', 'cardano_kb'}.
         """
-        # Tier 0: Config-forced modes
+        loaded = set(self._registry.loaded_api_ids())
+        available = loaded & CORE_APIS
+        if not available:
+            # Neither main API is loaded (a non-Cardano config): offer every loaded API until step 4's routing.
+            return loaded
+
+        # Tier 0: Config-forced modes (only ever naming APIs that loaded)
         routing_mode = self.config.routing_mode
-        if routing_mode == "gridscan_only":
-            return {"gridscan"}
-        if routing_mode == "cardano_kb_only":
-            return {"cardano_kb"}
-        if routing_mode == "both":
-            return {"gridscan", "cardano_kb"}
+        forced = {"gridscan_only": {"gridscan"}, "cardano_kb_only": {"cardano_kb"},
+                  "both": {"gridscan", "cardano_kb"}}.get(routing_mode)
+        if forced is not None:
+            return (forced & available) or available
 
         # Only route if we actually have both APIs
-        available = ({a for a in self._registry.api_ids if self._registry.get_tools(a)} & CORE_APIS) if self._v2_mode else {"gridscan"}
         if len(available) < 2:
             return available
 
@@ -590,11 +576,9 @@ Reply with ONLY the category name, nothing else."""
 
     def _gridscan_get_tool(self, path: str) -> tuple[Any, dict | None]:
         """(client, tool_def) for GridScan's GET endpoint at path, or (None, None) when it isn't loaded."""
-        tools = self._registry.get_tools("gridscan") if self._v2_mode else self._tools
-        for t in tools:
+        for t in self._registry.get_tools("gridscan"):
             if t.get("_path") == path and t.get("_method") == "GET":
-                client = self._registry.get_client("gridscan") if self._v2_mode else self._api
-                return client, t
+                return self._registry.get_client("gridscan"), t
         return None, None
 
     async def _probe_hash(self, value: str) -> tuple[str | None, str]:
@@ -776,16 +760,13 @@ Reply with ONLY the category name, nothing else."""
             except json.JSONDecodeError:
                 arguments = {}
 
-        # V2: Route to correct client
-        api_id = tool_def.get("_api_id") or "gridscan"  # V1 tools carry an empty _api_id
-        if self._v2_mode:
-            resolved = self._registry.resolve_tool(tool_name)
-            if resolved:
-                client, _ = resolved
-            else:
-                client = self._api
-        else:
-            client = self._api
+        api_id = tool_def.get("_api_id") or "gridscan"
+        resolved = self._registry.resolve_tool(tool_name)
+        client = resolved[0] if resolved else self._registry.get_client(api_id)
+        if client is None:
+            payload = {"error": True, "message": f"The {api_id} API is not loaded, so {tool_name} can't be called."}
+            call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False, "api_id": api_id}
+            return json.dumps(payload), payload, call
 
         logger.info(f"Tool call: [{api_id}] {tool_name}({json.dumps(arguments)[:200]})")
         result = await client.call_tool(tool_def, arguments)
@@ -851,31 +832,20 @@ Reply with ONLY the category name, nothing else."""
         # --- Handle /tools command ---
         stripped = user_message.strip()
         if stripped.lower() == "/tools":
-            if self._v2_mode:
-                lines = []
-                for api_id in self._registry.api_ids:
-                    api_tools = self._registry.get_tools(api_id)
-                    entry = self._registry.get_api(api_id)
-                    name = entry.registration.name if entry else api_id
-                    by_tag: dict[str, list] = {}
-                    for t in api_tools:
-                        tag = t.get("_tags", ["Other"])[0] if t.get("_tags") else "Other"
-                        by_tag.setdefault(tag, []).append(t["name"])
-                    lines.append(f"\n**{name}** ({len(api_tools)} endpoints)\n")
-                    for tag in sorted(by_tag):
-                        lines.append(f"**{tag}** ({len(by_tag[tag])})")
-                        for tname in by_tag[tag]:
-                            lines.append(f"  `{tname}`")
-            else:
-                by_tag = {}
-                for t in self._tools:
+            lines = []
+            for api_id in self._registry.api_ids:
+                api_tools = self._registry.get_tools(api_id)
+                entry = self._registry.get_api(api_id)
+                name = entry.registration.name if entry else api_id
+                by_tag: dict[str, list] = {}
+                for t in api_tools:
                     tag = t.get("_tags", ["Other"])[0] if t.get("_tags") else "Other"
                     by_tag.setdefault(tag, []).append(t["name"])
-                lines = [f"**{len(self._tools)} available endpoints:**\n"]
+                lines.append(f"\n**{name}** ({len(api_tools)} endpoints)\n")
                 for tag in sorted(by_tag):
-                    lines.append(f"\n**{tag}** ({len(by_tag[tag])})")
-                    for name in by_tag[tag]:
-                        lines.append(f"  `{name}`")
+                    lines.append(f"**{tag}** ({len(by_tag[tag])})")
+                    for tname in by_tag[tag]:
+                        lines.append(f"  `{tname}`")
             return {
                 "reply": "\n".join(lines),
                 "tool_calls": [],
@@ -903,27 +873,20 @@ Reply with ONLY the category name, nothing else."""
 
         self._context.add_user_message(session_id, actual_message)
 
-        # V2: Route to appropriate API(s)
-        if self._v2_mode:
-            selected_apis = await self._route_request(actual_message, session_id)
-            acc = access.current.get()
-            if acc is not None:
-                # The caller's limits (access.py) win over routing: never offer an API it may not use.
-                selected_apis = (set(selected_apis) & acc.apis) or set(acc.apis)
-            selected_apis = self._with_companion_apis(selected_apis, acc)
-            # Tool hierarchy: use priority subset for combined routing to reduce token overhead
-            use_priority = len(selected_apis & CORE_APIS) > 1
-            active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=use_priority)
-            if use_priority:
-                active_oai_tools.append(_load_more_tools_def(selected_apis & CORE_APIS))
-            # Build a focused tool_map for this request
-            active_tool_map = {t["name"]: t for t in active_tools}
-        else:
-            selected_apis = {"gridscan"}
-            use_priority = False
-            active_tools = self._tools
-            active_oai_tools = self._tools_openai_format
-            active_tool_map = self._tool_map
+        # Route to the API(s) this message needs
+        selected_apis = await self._route_request(actual_message, session_id)
+        acc = access.current.get()
+        if acc is not None:
+            # The caller's limits (access.py) win over routing: never offer an API it may not use.
+            selected_apis = (set(selected_apis) & acc.apis) or set(acc.apis)
+        selected_apis = self._with_companion_apis(selected_apis, acc)
+        # Tool hierarchy: use priority subset for combined routing to reduce token overhead
+        use_priority = len(selected_apis & CORE_APIS) > 1
+        active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=use_priority)
+        if use_priority:
+            active_oai_tools.append(_load_more_tools_def(selected_apis & CORE_APIS))
+        # Build a focused tool_map for this request
+        active_tool_map = {t["name"]: t for t in active_tools}
 
         apis_actually_used: set[str] = set()
 
@@ -1030,7 +993,7 @@ Reply with ONLY the category name, nothing else."""
                     except json.JSONDecodeError:
                         args = {}
 
-                    if tool_name == LOAD_MORE_TOOLS and self._v2_mode:
+                    if tool_name == LOAD_MORE_TOOLS:
                         wanted = args.get("api") if isinstance(args, dict) else None
                         if wanted in selected_apis:
                             have = {t["function"]["name"] for t in active_oai_tools}
@@ -1087,8 +1050,8 @@ Reply with ONLY the category name, nothing else."""
 
                 # V2: Dynamic API expansion — if the model's response indicates
                 # it needs the other API, expand tools and retry (once only)
-                if self._v2_mode and not expanded_once and len(selected_apis & CORE_APIS) < 2:
-                    other_api = set(CORE_APIS) - selected_apis
+                if not expanded_once and len(selected_apis & CORE_APIS) < 2:
+                    other_api = self._core_loaded() - selected_apis
                     acc = access.current.get()
                     if acc is not None:
                         other_api &= set(acc.apis)
@@ -1116,13 +1079,13 @@ Reply with ONLY the category name, nothing else."""
                 if raw_mode and raw_json_responses:
                     json_blocks = []
                     for rj in raw_json_responses:
-                        api_label = f" [{rj.get('api_id', '')}]" if self._v2_mode else ""
+                        api_label = f" [{rj.get('api_id', '')}]" if self._multi_core() else ""
                         json_blocks.append(f"**{rj['endpoint']}{api_label}**\n```json\n{json.dumps(rj['data'], indent=2, default=str)}\n```")
                     reply_text = "\n\n".join(json_blocks)
                 else:
                     reply_text = self._context.expand_shortened(session_id, reply_text)
 
-                if self._v2_mode and len(apis_actually_used & CORE_APIS) > 1:
+                if len(apis_actually_used & CORE_APIS) > 1:
                     self._context.get_memory(session_id).last_api_consulted = "both"
                 self._context.add_assistant_message(session_id, reply_text)
                 return {
@@ -1224,47 +1187,43 @@ Reply with ONLY the category name, nothing else."""
 
     @property
     def api_call_log(self) -> list[dict]:
-        if self._v2_mode:
-            # Merge logs from all API clients
-            combined = []
-            for api_id in self._registry.api_ids:
-                client = self._registry.get_client(api_id)
-                if client:
-                    combined.extend(client.call_log)
-            combined.sort(key=lambda x: x.get("timestamp", 0))
-            return combined
-        return self._api.call_log
+        """Recent calls across every API, oldest first."""
+        combined = []
+        for api_id in self._registry.api_ids:
+            client = self._registry.get_client(api_id)
+            if client:
+                combined.extend(client.call_log)
+        combined.sort(key=lambda x: x.get("timestamp", 0))
+        return combined
 
     @property
     def api_analytics(self) -> dict:
-        """Get aggregated analytics across all API calls."""
-        if self._v2_mode:
-            combined = {
-                "total_calls": 0,
-                "total_errors": 0,
-                "total_duration_ms": 0,
-                "apis": {},
-            }
-            for api_id in self._registry.api_ids:
-                client = self._registry.get_client(api_id)
-                if client:
-                    api_tools = self._registry.get_tools(api_id)
-                    analytics = client.get_analytics(total_endpoints=len(api_tools))
-                    combined["total_calls"] += analytics.get("total_calls", 0)
-                    combined["total_errors"] += analytics.get("total_errors", 0)
-                    combined["total_duration_ms"] += analytics.get("total_duration_ms", 0)
-                    combined["apis"][api_id] = analytics
-            combined["total_endpoints"] = len(self._tools)
-            return combined
-        return self._api.get_analytics(total_endpoints=len(self._tools))
+        """Analytics across every API: the totals and endpoint table the analytics page shows, plus each
+        API's own figures under ``apis``."""
+        out = {"total_calls": 0, "total_errors": 0, "total_duration_ms": 0, "endpoints": {}, "apis": {}}
+        weighted_ms = 0
+        apis = [a for a in self._registry.api_ids if self._registry.get_client(a)]
+        for api_id in apis:
+            a = self._registry.get_client(api_id).get_analytics(total_endpoints=len(self._registry.get_tools(api_id)))
+            out["apis"][api_id] = a
+            out["total_calls"] += a.get("total_calls", 0)
+            out["total_errors"] += a.get("total_errors", 0)
+            weighted_ms += a.get("avg_duration_ms", 0) * a.get("total_calls", 0)
+            for ep, stats in (a.get("endpoints") or {}).items():
+                out["endpoints"][f"{api_id}: {ep}" if len(apis) > 1 else ep] = {**stats, "api_id": api_id}
+        total = out["total_calls"]
+        out["total_duration_ms"] = weighted_ms
+        out["error_rate"] = round(out["total_errors"] / total * 100, 1) if total else 0
+        out["avg_duration_ms"] = round(weighted_ms / total) if total else 0
+        out["unique_endpoints_used"] = len(out["endpoints"])
+        out["total_endpoints_available"] = out["total_endpoints"] = len(self._tools)
+        out["coverage_pct"] = round(len(out["endpoints"]) / len(self._tools) * 100, 1) if self._tools else 0
+        out["endpoints"] = dict(sorted(out["endpoints"].items(), key=lambda kv: kv[1].get("calls", 0), reverse=True))
+        return out
 
     @property
     def backend_type(self) -> str:
         return "emergent/litellm" if self._use_emergent else "anthropic"
-
-    @property
-    def v2_mode(self) -> bool:
-        return self._v2_mode
 
     @property
     def registry(self) -> APIRegistry:
@@ -1298,4 +1257,3 @@ Reply with ONLY the category name, nothing else."""
 
     async def close(self):
         await self._registry.close()
-        await self._api.close()
