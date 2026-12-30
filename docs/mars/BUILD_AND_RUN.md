@@ -1,11 +1,11 @@
-# Build and run MARS (the Gridscan agent)
+# Build and run MARS
 
-This guide gets the agent running locally: as a web server with a chat UI and JSON API, or as a
-terminal chat. It also covers running the tests. The agent lives in the `mars/`
-folder of the repository, and **every command runs from that folder**:
+This guide gets MARS (Multi API Router Service) running locally: as a web server with a chat UI and JSON
+API, or as a terminal chat. It also covers running the tests. MARS lives in the `mars/` folder of the
+repository (the one with `requirements.txt`), and **every command runs from that folder**:
 
 ```bash
-cd mars/mars
+cd mars
 ```
 
 ## 1. Prerequisites
@@ -13,11 +13,13 @@ cd mars/mars
 | You need | Notes |
 |---|---|
 | Python 3.10 or newer | Tested with 3.12 |
-| An Anthropic API key | From <https://console.anthropic.com>. The agent calls Claude for every message. |
-| A Gridscan API key | Every data endpoint returns `401` without one. See [Get a Gridscan key](#get-a-gridscan-key). |
-| Outbound HTTPS | To `ada.api.gridscan.io` and `api.anthropic.com` |
+| An Anthropic API key | From <https://console.anthropic.com>. MARS calls Claude for every message. |
+| The keys your config's APIs need | None for `config/weather.yaml`. A Gridscan key for `config/cardano.yaml`: see [Get a Gridscan key](#get-a-gridscan-key). |
+| Outbound HTTPS | To `api.anthropic.com` and your APIs' hosts |
 
 ### Get a Gridscan key
+
+Only for `config/cardano.yaml`.
 
 Gridscan issues free keys by email. They expire after 30 days, and signup is rate-limited per IP:
 
@@ -49,34 +51,46 @@ mars-cli --help               # the terminal chat, installed as a command
 
 ## 3. Configure
 
-The APIs come from a config file: set `MARS_CONFIG=config/cardano.yaml` for the Cardano setup (the
-format is in the [README](../../mars/README.md#config-file)). The Cardano config reads its keys from the
-environment variables below.
+The APIs come from a config file named by `MARS_CONFIG` (the format is in the
+[README](../../mars/README.md#config-file)). Two ship with MARS:
+
+- `config/weather.yaml`: Open-Meteo's public APIs. Needs nothing but `ANTHROPIC_API_KEY`.
+- `config/cardano.yaml`: Gridscan, the BridgeBot knowledge base and the Midnight schedule. Reads the
+  Cardano variables below.
+
+A config file reads its keys from whatever variables it names with `${VAR}`. MARS's own variables:
 
 | Variable | Required | Default | Used by |
 |---|---|---|---|
-| `MARS_CONFIG` | no, but set it | — | web server: the config file. Without it the Cardano setup is built from these variables (deprecated). |
+| `MARS_CONFIG` | no, but set it | — | web server and CLI: the config file. Without it the Cardano setup is built from the Cardano variables (deprecated). |
 | `ANTHROPIC_API_KEY` | yes | — | everything |
-| `GRIDSCAN_API_KEY` | yes (in practice) | — | everything |
-| `BRIDGEBOT_KB_URL`, `BRIDGEBOT_KB_API_KEY` | no | — | the knowledge base (`bridgebot_kb`); left out when the URL is unset. Without `MARS_CONFIG`: `CARDANO_KB_BASE_URL`, `CARDANO_KB_API_KEY` |
-| `BRIDGEBOT_KB_API_KEY_PUBLIC`, `BRIDGEBOT_KB_API_KEY_FULL` | with a callers file | — | the knowledge base keys for public-tier and full-tier callers |
-| `BRIDGEBOT_KB_ENABLED`, `MIDNIGHT_API_ENABLED` | no | `true` | set `false` to leave an API out |
-| `AGENT_MODEL` | no | `claude-sonnet-5-5` | web server only (the CLI uses `--model`) |
-| `GRIDSCAN_BASE_URL` | no | `https://ada.api.gridscan.io` | web server only (the CLI uses `--base-url`) |
+| `AGENT_MODEL` | no | `claude-sonnet-5-5` | the model, when the config doesn't set `agent.model` (both bundled configs read `${AGENT_MODEL}`) |
 | `AGENT_TEST_PORT` | no | `8099` | `python -m mars.server` only |
 | `AGENT_HOST` | no | `127.0.0.1` | `python -m mars.server` only. `0.0.0.0` listens on every network interface. |
 | `AGENT_API_KEY` | no, but set it before exposing the server | — | web server: see [Securing the server](#securing-the-server) |
+| `AGENT_CALLERS_FILE` | no | — | web server: a key per application, with its APIs, workspaces and knowledge classes (replaces `AGENT_API_KEY`) |
 | `AGENT_CORS_ORIGINS` | no | none | web server: see [Securing the server](#securing-the-server) |
+| `AGENT_REVISION` | no | — | shown by `GET /api/status` (e.g. the deployed git revision) |
 | `EMERGENT_LLM_KEY` | no | — | Only for the Emergent hosting platform; used only when `ANTHROPIC_API_KEY` is unset |
 
+The Cardano config's variables:
+
+| Variable | Required | Default | Used for |
+|---|---|---|---|
+| `GRIDSCAN_API_KEY` | yes (in practice) | — | Gridscan; left out (and listed as unavailable) when unset |
+| `GRIDSCAN_BASE_URL` | no | `https://ada.api.gridscan.io` | Gridscan |
+| `BRIDGEBOT_KB_URL`, `BRIDGEBOT_KB_API_KEY` | no | — | the knowledge base (`bridgebot_kb`); left out when the URL is unset. Without `MARS_CONFIG`: `CARDANO_KB_BASE_URL`, `CARDANO_KB_API_KEY` |
+| `BRIDGEBOT_KB_API_KEY_PUBLIC`, `BRIDGEBOT_KB_API_KEY_FULL` | with a callers file | — | the knowledge base keys for public-tier and full-tier callers |
+| `BRIDGEBOT_KB_ENABLED`, `MIDNIGHT_API_ENABLED` | no | `true` | set `false` to leave an API out |
+
 ```bash
-export MARS_CONFIG=config/cardano.yaml
+export MARS_CONFIG=config/weather.yaml       # or config/cardano.yaml, plus GRIDSCAN_API_KEY
 export ANTHROPIC_API_KEY=sk-ant-...
-export GRIDSCAN_API_KEY=your-gridscan-key
 ```
 
-Everything else (token limits, rate limit, history length, system prompt) is set in code through
-`AgentConfig`. See the [integration guide](API_INTEGRATION.md#configuration-reference).
+Per-API settings (rate limit, timeout, operations, prompt text) are in the config file. History length,
+session limits and token limits are `AgentConfig` settings in code: see the
+[integration guide](API_INTEGRATION.md#configuration-reference).
 
 ## 4. Run the web server
 
@@ -87,7 +101,7 @@ uvicorn mars.server:app --port 8099
 | URL | What it is |
 |---|---|
 | <http://localhost:8099/> | Chat UI |
-| <http://localhost:8099/analytics> | Gridscan call analytics dashboard |
+| <http://localhost:8099/analytics> | API call analytics dashboard |
 | <http://localhost:8099/docs> | FastAPI's interactive API docs |
 | `http://localhost:8099/api/...` | The JSON API (see the [integration guide](API_INTEGRATION.md)) |
 
@@ -97,9 +111,11 @@ Check that it works:
 curl -s localhost:8099/api/health
 # {"status":"ok","tools_loaded":0,"initialized":false}   <- tools load on the first chat
 
+curl -s localhost:8099/api/status          # the APIs that loaded, and the ones that didn't and why
+
 curl -s -X POST localhost:8099/api/chat \
   -H 'Content-Type: application/json' \
-  -d '{"message": "Show me the latest block", "session_id": "demo"}'
+  -d '{"message": "Will it rain in Galway tomorrow?", "session_id": "demo"}'
 ```
 
 ### Securing the server
@@ -129,12 +145,12 @@ uvicorn mars.server:app --host 0.0.0.0 --port 8099
 ## 5. Or run the terminal chat
 
 ```bash
-python -m mars.cli       # or mars-cli, if installed as a package
-# options: --model, --session, --base-url, --anthropic-key, --gridscan-key
+python -m mars.cli       # or mars-cli, if installed as a package; reads MARS_CONFIG
+# options: --model, --session, --anthropic-key (and, without MARS_CONFIG, --gridscan-key, --base-url)
 ```
 
 At the `You >` prompt, type a question, or one of these commands: `tools` (list endpoints),
-`memory` (what the session remembers), `log` (the last 10 Gridscan calls), `clear` (reset the
+`memory` (what the session remembers), `log` (the last 10 API calls), `clear` (reset the
 session), `quit`. The `/raw <question>` and `/tools` chat commands work here too.
 
 ## 6. Run the tests
@@ -144,7 +160,8 @@ pip install pytest
 python -m pytest tests
 ```
 
-The tests use a fake API and a fake model, so they need no keys or network.
+The tests use fake APIs and a fake model, so they need no keys or network. The live tests (`test_*live*`) are
+skipped unless their keys are set.
 
 ## Troubleshooting
 
@@ -153,10 +170,12 @@ The tests use a fake API and a fake model, so they need no keys or network.
 | `ModuleNotFoundError: No module named 'mars'` | Not running from `mars/`. `cd` there first, or install the package (step 2). |
 | `ModuleNotFoundError` for another module | The virtualenv isn't active, or dependencies weren't installed. Activate it and repeat step 2. |
 | Reply text starts with `LLM error: … Missing Anthropic API Key` | `ANTHROPIC_API_KEY` isn't set in the shell that started the server. The HTTP status is still `200`. |
-| Replies say the API returned `401` | `GRIDSCAN_API_KEY` is missing, wrong or expired (free keys last 30 days). |
+| Replies say an API returned `401` | That API's key is missing, wrong or expired (Gridscan's free keys last 30 days). `GET /api/status?deep=true` checks keys for APIs with a `health.auth_check`. |
+| An API is missing from `/api/status` | It's under `unavailable` with the reason: a variable not set, `enabled: false`, or its OpenAPI description didn't load. |
+| Startup fails with a config error | The message names the file and field, e.g. `apis[weather].match[0]: not a valid regular expression`. |
 | `address already in use` | Something else is on port 8099. Pick another with `--port`. |
-| First message is slow | The first chat fetches the OpenAPI spec and builds the tools. Later messages skip this. |
-| `I made several API calls but couldn't complete the analysis` | The model used all 5 tool rounds. Ask a narrower question. |
+| First message is slow | The first chat fetches the OpenAPI descriptions and builds the tools. Later messages skip this. |
+| `I made several API calls but couldn't complete the analysis` | The model used all its tool rounds (`agent.max_tool_rounds`). Ask a narrower question, or raise it. |
 
 ## Known issues
 

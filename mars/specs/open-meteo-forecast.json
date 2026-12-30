@@ -1,0 +1,144 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Open-Meteo Forecast",
+    "version": "1",
+    "description": "Current weather and forecasts up to 16 days. Free for non-commercial use; see https://open-meteo.com/en/terms."
+  },
+  "paths": {
+    "/v1/forecast": {
+      "get": {
+        "operationId": "getForecast",
+        "summary": "Current conditions and the forecast for a location (and up to 92 past days).",
+        "parameters": [
+          {
+            "name": "latitude",
+            "in": "query",
+            "required": true,
+            "description": "Latitude in degrees (from places_searchPlaces).",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "longitude",
+            "in": "query",
+            "required": true,
+            "description": "Longitude in degrees (from places_searchPlaces).",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "current",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated current variables, e.g. temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,is_day.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hourly",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated hourly variables, e.g. temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,uv_index.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "daily",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated daily variables, e.g. weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,sunrise,sunset,uv_index_max.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "timezone",
+            "in": "query",
+            "required": false,
+            "description": "Time zone for times and daily values. Use auto (the place's own).",
+            "schema": {
+              "type": "string",
+              "default": "auto"
+            }
+          },
+          {
+            "name": "forecast_days",
+            "in": "query",
+            "required": false,
+            "description": "Days of forecast, 1-16 (default 7). Ask only for what the question needs.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 16
+            }
+          },
+          {
+            "name": "past_days",
+            "in": "query",
+            "required": false,
+            "description": "Also return this many past days, 0-92: recent days the archive doesn't have yet.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 92
+            }
+          },
+          {
+            "name": "temperature_unit",
+            "in": "query",
+            "required": false,
+            "description": "celsius (default) or fahrenheit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "celsius",
+                "fahrenheit"
+              ]
+            }
+          },
+          {
+            "name": "wind_speed_unit",
+            "in": "query",
+            "required": false,
+            "description": "kmh (default), ms, mph or kn.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "kmh",
+                "ms",
+                "mph",
+                "kn"
+              ]
+            }
+          },
+          {
+            "name": "precipitation_unit",
+            "in": "query",
+            "required": false,
+            "description": "mm (default) or inch.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "mm",
+                "inch"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON"
+          },
+          "400": {
+            "description": "{error: true, reason}"
+          }
+        }
+      }
+    }
+  }
+}
