@@ -116,6 +116,9 @@ async def startup():
     _agent = MarsAgent(config=config)
     access.configure([r.api_id for r in _agent.config.api_registrations],
                      _agent.registry.apis_with_access(access.WORKSPACE_KNOWLEDGE))
+    if config_file and os.environ.get("AGENT_API_ROUTING_MODE", "auto") != "auto":
+        logger.warning("AGENT_API_ROUTING_MODE is not read with a config file: set agent.routing "
+                       "({mode: fixed, apis: [...]}) in it instead")
     if config_file and any(k.startswith("CARDANO_KB_") for k in os.environ):
         logger.warning("CARDANO_KB_* variables are not read with a config file: config/cardano.yaml uses "
                        "BRIDGEBOT_KB_URL, BRIDGEBOT_KB_API_KEY, BRIDGEBOT_KB_API_KEY_PUBLIC/FULL and BRIDGEBOT_KB_ENABLED")

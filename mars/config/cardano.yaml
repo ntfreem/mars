@@ -13,6 +13,16 @@ agent:
   # unix_times_utc / cardano_token_amounts transforms. chain_api: the API with GridScan's endpoints.
   plugins:
     - cardano: {chain_api: gridscan}
+  # Questions that clearly need chain data and an explanation together go to both without a model call.
+  # Others are decided by each API's match / weak_match patterns, then a follow-up check, then a model call.
+  routing:
+    together:
+      - apis: [gridscan, bridgebot_kb]
+        match:
+          - 'explain\s+(?:this|the|that)\s+(?:transaction|block|governance|proposal|delegation|vote|stake)'
+          - '(?:show|get)\s+.*\band\b\s+explain'
+          - 'explain\s+.*\band\b\s+(?:show|get)'
+          - 'what\s+does\s+(?:this|that)\s+(?:transaction|block|vote|proposal)\s+mean'
 
 apis:
   # Live Cardano chain data. Needs GRIDSCAN_API_KEY.
@@ -20,8 +30,9 @@ apis:
     name: Gridscan API
     description: >-
       Cardano blockchain data: transactions, blocks, epochs, addresses, stake accounts, native assets, tokens,
-      stake pools, delegation, rewards, governance, DReps, proposals, voting, and network statistics. Use for any
-      question about actual on-chain activity or state.
+      stake pools, delegation, rewards, governance, DReps, proposals, voting, and network statistics, plus (with
+      the Midnight API) the Midnight Glacier Drop NIGHT redemption schedule of an address. Use for any question
+      about actual on-chain activity or state: account lookups, balances, actual rewards, the current epoch.
     base_url: ${GRIDSCAN_BASE_URL:-https://ada.api.gridscan.io}
     openapi: https://ada.api.gridscan.io/api/openapi.json
     auth: {header: x-project-id, key: "${GRIDSCAN_API_KEY}"}
@@ -36,6 +47,23 @@ apis:
       epoch_by_number_api_epochs__number__get, pool_info_api_pools__pool_id__get,
       drep_detail_api_governance_dreps__drep_id__get, list_proposals_api_governance_proposals_get,
       asset_summary_api_assets__asset__get, network_info_api_network_get]
+    # Patterns (case-insensitive) that mean a question needs chain data: identifiers and live figures.
+    match:
+      - 'addr1[a-z0-9]{50}'
+      - 'stake1[a-z0-9]{50}'
+      - 'pool1[a-z0-9]{50}'
+      - 'drep1[a-z0-9]{50}'
+      - '\b[a-f0-9]{64}\b'
+      - '(?:current|latest|recent|last)\s+(?:(?:cardano|network|mainnet|chain)\s+)?(?:epoch|block|slot)'
+      - '(?:balance|utxo|delegation)\s+(?:of|for)\b'
+      - 'show\s+me\s+(?:the\s+)?(?:transaction|tx|block|address|balance)'
+      - '\b(?:(?:current|latest)\s+)?ada\s+price\b|\bprice\s+of\s+ada\b|\b(?:current|latest)\s+price\b'
+      - '\btreasury\s+(?:balance|size|amount|holdings?)\b|\b(?:in|of)\s+the\s+(?:cardano\s+)?treasury\s+(?:right\s+)?now\b'
+      - '\b(?:current|latest)\s+(?:cardano\s+)?treasury\b|\bhow\s+much\s+(?:ada\s+)?is\s+in\s+the\s+(?:cardano\s+)?treasury\b'
+      - '\b(?:(?:current|latest)\s+)?(?:circulating|current|total)\s+(?:ada\s+)?supply\b'
+      - '\b(?:(?:current|latest)\s+)?total\s+(?:active\s+|live\s+|delegated\s+)?stake\b'
+      - '\b(?:current|latest)\s+(?:protocol\s+|governance\s+|network\s+)?parameters?\b'
+      - '\b(?:current|latest)\s+(?:\w+\s+){0,2}thresholds?\b'
     companions: [midnight]                          # the redemption schedule comes with chain data
     transforms: [unix_times_utc, cardano_token_amounts]
     rate_limit_per_minute: 50
@@ -76,6 +104,18 @@ apis:
                           listFaqs, similarChunks, relatedEntries, getEntryProvenance, listCategories,
                           listSearchMethods, getFreshness]
     transforms: [evidence]                          # knowledge entries are kept with their sources
+    match:                                          # concept and documentation questions
+      - 'cip[\s-]?\d+'
+      - 'what\s+is\s+(?:a|an)\s+\w+'
+      - 'how\s+(?:does|do)\s+(?:the\s+|an?\s+)?\w+\s+work'
+      - '(?:explain|describe)\s+(?:the\s+)?(?:eutxo|plutus|marlowe|ouroboros|shelley|byron|conway|babbage|alonzo|allegra|mary)'
+      - 'documentation\s+(?:about|on|for)'
+      - 'technical\s+(?:specification|note|guide)\b'
+    # "what is the X" is a concept ("the eUTXO model") or data ("the latest block"): it never picks the
+    # knowledge base by itself, but stops chain data being chosen alone unless it is part of a data match.
+    weak_match:
+      - 'what\s+is\s+the\s+\w+'
+
     instructions: {file: cardano/bridgebot_kb.md}
     health: {path: /v1/health, auth_check: getCapabilities}
 

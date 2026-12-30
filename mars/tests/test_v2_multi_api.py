@@ -313,37 +313,37 @@ class TestRouting:
 
     @pytest.mark.asyncio
     async def test_forced_gridscan_mode(self, agent):
-        agent.config.routing_mode = "gridscan_only"
+        agent.config.routing_mode, agent.config.routing_apis = "fixed", ["gridscan"]
         assert await agent._route_request("What is CIP-1694?", "s1") == {"gridscan"}
 
     @pytest.mark.asyncio
     async def test_forced_kb_mode(self, agent):
-        agent.config.routing_mode = "bridgebot_kb_only"
+        agent.config.routing_mode, agent.config.routing_apis = "fixed", ["bridgebot_kb"]
         assert await agent._route_request("Show me the latest block", "s1") == {"bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_forced_both_mode(self, agent):
-        agent.config.routing_mode = "both"
+        agent.config.routing_mode, agent.config.routing_apis = "fixed", ["gridscan", "bridgebot_kb"]
         assert await agent._route_request("Hello", "s1") == {"gridscan", "bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_ambiguous_uses_llm_classification(self, agent):
         """When no deterministic pattern matches, the LLM classifier is called."""
-        with patch.object(agent, '_classify_with_llm', new_callable=AsyncMock, return_value="both") as mock_cls:
+        with patch.object(agent, '_choose_with_model', new_callable=AsyncMock, return_value={"gridscan", "bridgebot_kb"}) as mock_cls:
             result = await agent._route_request("Tell me about Cardano", "s1")
             assert result == {"gridscan", "bridgebot_kb"}
             mock_cls.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_llm_classification_gridscan(self, agent):
-        with patch.object(agent, '_classify_with_llm', new_callable=AsyncMock, return_value="gridscan"):
+        with patch.object(agent, '_choose_with_model', new_callable=AsyncMock, return_value={"gridscan"}):
             result = await agent._route_request("What rewards did I earn last epoch?", "s1")
             # This may match deterministic or fall through — just verify it's not empty
             assert len(result) >= 1
 
     @pytest.mark.asyncio
     async def test_llm_classification_kb(self, agent):
-        with patch.object(agent, '_classify_with_llm', new_callable=AsyncMock, return_value="bridgebot_kb"):
+        with patch.object(agent, '_choose_with_model', new_callable=AsyncMock, return_value={"bridgebot_kb"}):
             result = await agent._route_request("Explain the Ouroboros protocol", "s1")
             assert "bridgebot_kb" in result
 
@@ -360,7 +360,7 @@ class TestRouting:
     async def test_follow_up_to_both(self, agent):
         agent._context.add_user_message("s1", "dummy")
         memory = agent._context.get_memory("s1")
-        memory.last_api_consulted = "both"
+        memory.last_apis = ["bridgebot_kb", "gridscan"]
         result = await agent._route_request("What about the other thing?", "s1")
         assert result == {"gridscan", "bridgebot_kb"}
 
@@ -379,30 +379,6 @@ class TestFollowUp:
         assert _is_follow_up("And what is the status?")
         assert not _is_follow_up("Show me the latest block")
         assert not _is_follow_up("What is CIP-1694?")
-
-
-class TestNeedsOtherAPI:
-    def test_detects_kb_need(self):
-        agent = MarsAgent(config=AgentConfig(gridscan_api_key="test"))
-        assert agent._needs_other_api(
-            "I don't have access to documentation about how staking rewards are calculated.",
-            {"bridgebot_kb"},
-        )
-        assert not agent._needs_other_api(
-            "Here are your staking rewards for the past 5 epochs.",
-            {"bridgebot_kb"},
-        )
-
-    def test_detects_gridscan_need(self):
-        agent = MarsAgent(config=AgentConfig(gridscan_api_key="test"))
-        assert agent._needs_other_api(
-            "I would need to look up the actual blockchain data to answer this.",
-            {"gridscan"},
-        )
-        assert not agent._needs_other_api(
-            "According to the documentation, staking works as follows...",
-            {"gridscan"},
-        )
 
 
 # ---- Operation Coverage Tests ----

@@ -9,7 +9,7 @@
 4. An API that failed to load still turned on multi-API mode and was routed to with no tools. Since spec 001
    there is one path for any number of APIs: a failed API is reported and the others still work.
 5. The KB was registered with no base URL when CARDANO_KB_BASE_URL was missing.
-6. A turn that used both APIs never recorded "both" for follow-ups.
+6. A turn that used both APIs never recorded both for follow-ups.
 """
 import asyncio
 import json
@@ -92,7 +92,7 @@ async def test_data_questions_route_to_gridscan_without_a_model_call(question):
 
     async def no_llm(*a, **k):
         raise AssertionError("classifier should not be needed")
-    agent._classify_with_llm = no_llm
+    agent._choose_with_model = no_llm
     assert await agent._route_request(question, "s") == {"gridscan"}
 
 
@@ -101,8 +101,8 @@ async def test_concept_question_with_the_still_routes_to_kb():
     agent, _ = _v2_agent()
 
     async def llm(*a, **k):
-        return "bridgebot_kb"
-    agent._classify_with_llm = llm
+        return {"bridgebot_kb"}
+    agent._choose_with_model = llm
     assert await agent._route_request("What is the eUTXO model?", "s") == {"bridgebot_kb"}
 
 
@@ -130,7 +130,7 @@ def test_combined_mode_can_load_the_full_tool_set(monkeypatch):
     assert clients["gridscan"].calls == [delegators]
     assert [c["tool"] for c in result["tool_calls"]] == [delegators, "bridgebot_kb_searchHybrid"]  # meta tool not reported
     assert result["apis_used"] == ["bridgebot_kb", "gridscan"]
-    assert agent.get_session_memory("s")["last_api_consulted"] == "both"
+    assert agent.get_session_memory("s")["last_api_consulted"] == "bridgebot_kb, gridscan"
 
 
 # ---- 3. Circuit breaker ----
@@ -212,9 +212,10 @@ def test_routing_classifier_leaves_room_for_thinking(monkeypatch):
 
     async def acompletion(**params):
         seen.update(params)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="KB_ONLY"))])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='["bridgebot_kb"]'))])
     monkeypatch.setattr(agent_mod.litellm, "acompletion", acompletion)
-    assert asyncio.run(agent._classify_with_llm("Tell me about governance", "s")) == "bridgebot_kb"
+    got = asyncio.run(agent._choose_with_model("Tell me about governance", "s", ["gridscan", "bridgebot_kb"]))
+    assert got == {"bridgebot_kb"}
     assert seen["max_tokens"] >= 1024
 
 
@@ -236,9 +237,9 @@ def test_kb_instructions_cover_an_unavailable_knowledge_base():
 
 
 def _no_classifier(agent, monkeypatch):
-    async def classify(msg, session_id):
+    async def classify(msg, session_id, candidates):
         raise AssertionError(f"classifier called for {msg!r}")
-    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+    monkeypatch.setattr(agent, "_choose_with_model", classify)
 
 
 @pytest.mark.parametrize("msg,expected", [
@@ -276,10 +277,10 @@ def test_weak_concept_match_alone_goes_to_the_classifier(msg, monkeypatch):
     agent, _ = _v2_agent()
     asked = []
 
-    async def classify(m, session_id):
+    async def classify(m, session_id, candidates):
         asked.append(m)
-        return "bridgebot_kb"
-    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+        return {"bridgebot_kb"}
+    monkeypatch.setattr(agent, "_choose_with_model", classify)
     assert asyncio.run(agent._route_request(msg, "s")) == {"bridgebot_kb"} and asked == [msg]
 
 
@@ -291,10 +292,10 @@ def test_concept_plus_live_figure_is_ambiguous(msg, monkeypatch):
     agent, _ = _v2_agent()
     asked = []
 
-    async def classify(m, session_id):
+    async def classify(m, session_id, candidates):
         asked.append(m)
-        return "both"
-    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+        return {"gridscan", "bridgebot_kb"}
+    monkeypatch.setattr(agent, "_choose_with_model", classify)
     assert asyncio.run(agent._route_request(msg, "s")) == {"gridscan", "bridgebot_kb"} and asked
 
 
@@ -303,10 +304,10 @@ def test_concept_clause_next_to_a_data_request_is_not_routed_to_one_api(monkeypa
     agent, _ = _v2_agent()
     asked = []
 
-    async def classify(msg, session_id):
+    async def classify(msg, session_id, candidates):
         asked.append(msg)
-        return "both"
-    monkeypatch.setattr(agent, "_classify_with_llm", classify)
+        return {"gridscan", "bridgebot_kb"}
+    monkeypatch.setattr(agent, "_choose_with_model", classify)
     got = asyncio.run(agent._route_request("What is the NIGHT token and what is the current Cardano epoch?", "s"))
     assert asked and got == {"gridscan", "bridgebot_kb"}
 

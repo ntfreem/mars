@@ -23,7 +23,7 @@ import contextvars
 
 import litellm
 
-from mars.config import AgentConfig, DEFAULT_INSTRUCTIONS, ROUTING_PREAMBLE
+from mars.config import AgentConfig, DEFAULT_INSTRUCTIONS
 from mars import access
 from mars.config_file import legacy_config
 from mars.plugins import load_plugins
@@ -45,8 +45,8 @@ _FOLLOW_UP_PATTERNS = re.compile(
 
 # A tool the agent handles itself: in combined (priority-subset) mode it loads an API's full tool set.
 LOAD_MORE_TOOLS = "load_more_tools"
-# The two APIs today's routing chooses between (replaced by routing across any APIs in step 4).
-CORE_APIS = frozenset({"gridscan", "bridgebot_kb"})
+# A tool the agent handles itself: adds APIs that routing didn't select (once per question).
+USE_MORE_APIS = "use_more_apis"
 
 
 def _load_more_tools_def(api_ids) -> dict:
@@ -63,6 +63,29 @@ def _load_more_tools_def(api_ids) -> dict:
             },
         },
     }
+
+
+def _use_more_apis_def(apis: list) -> dict:
+    """apis: (id, name, description) of the APIs the caller may use that routing didn't select."""
+    listing = "\n".join(f"- {i}: {n}" + (f" ({d})" if d else "") for i, n, d in apis)
+    return {
+        "type": "function",
+        "function": {
+            "name": USE_MORE_APIS,
+            "description": ("Add APIs to this answer when the ones you have can't answer the question. Makes no "
+                            "API call; their tools are available on your next step. Usable once per question. "
+                            f"The APIs you can add:\n{listing}"),
+            "parameters": {
+                "type": "object",
+                "properties": {"apis": {"type": "array", "items": {"type": "string", "enum": [a[0] for a in apis]}}},
+                "required": ["apis"],
+            },
+        },
+    }
+
+
+def _overlaps(span, spans) -> bool:
+    return any(span[0] < e and s < span[1] for s, e in spans)
 
 
 def _is_follow_up(message: str) -> bool:
@@ -223,14 +246,6 @@ class MarsAgent:
         self._sync_tools()
         self._initialized = True
 
-    def _core_loaded(self) -> set[str]:
-        """The two APIs today's routing chooses between, of those that loaded tools (step 4 generalises this)."""
-        return set(self._registry.loaded_api_ids()) & CORE_APIS
-
-    def _multi_core(self) -> bool:
-        """Both main APIs loaded: routing between them, the combined prompt and tool shortlists apply."""
-        return len(self._core_loaded()) > 1
-
     def _rebuild_tool_formats(self, tools: list[dict]):
         """Build OpenAI and Anthropic format tool lists from internal tool defs."""
         self._tools_openai_format = []
@@ -253,8 +268,16 @@ class MarsAgent:
     def _build_system_prompt(self, session_id: str, selected_apis: set[str] | None = None,
                             priority_mode: bool = False) -> str:
         base = self.config.system_prompt or DEFAULT_INSTRUCTIONS
-        # The routing preamble only when both main APIs are loaded; each API's instructions whenever it is in play.
-        parts = [ROUTING_PREAMBLE] if self._multi_core() else []
+        # With several APIs in play, a list of them; and each API's instructions whenever it is in play.
+        parts = []
+        in_play = [a for a in self._registry.api_ids if selected_apis and a in selected_apis]
+        if len(in_play) > 1:
+            listing = []
+            for a in in_play:
+                reg = self._registry.registration(a)
+                listing.append(f"- **{reg.name if reg else a}** (`{a}_*` tools)" + (f": {reg.description}" if reg and reg.description else ""))
+            parts.append("You have these APIs for this question:\n" + "\n".join(listing) +
+                         "\n\nUse the ones the question needs. When you use several, combine what they return into one answer.")
         for api_id in self._registry.api_ids:
             reg = self._registry.registration(api_id)
             if selected_apis and api_id in selected_apis and reg and reg.instructions:
@@ -273,216 +296,129 @@ class MarsAgent:
         ctx_summary = memory.get_context_summary()
         return f"{base}\n\n## Current Session Context\n{ctx_summary}"
 
-    # ---- V2: Intelligent API Routing ----
+    # ---- Routing (spec 001, section 4) ----
 
-    # Fast-path deterministic patterns — these are unambiguous and don't need LLM classification
-    _GRIDSCAN_DETERMINISTIC = re.compile(
-        r'(?i)(?:'
-        r'addr1[a-z0-9]{50}'         # Payment address
-        r'|stake1[a-z0-9]{50}'       # Stake address
-        r'|pool1[a-z0-9]{50}'        # Pool ID
-        r'|drep1[a-z0-9]{50}'        # DRep ID
-        r'|\b[a-f0-9]{64}\b'         # 64-char hex hash
-        r'|(?:current|latest|recent|last)\s+(?:(?:cardano|network|mainnet|chain)\s+)?(?:epoch|block|slot)'  # Live data
-        r'|(?:balance|utxo|delegation)\s+(?:of|for)\b'
-        r'|show\s+me\s+(?:the\s+)?(?:transaction|tx|block|address|balance)'
-        # Live network figures asked for without an identifier
-        r'|\b(?:(?:current|latest)\s+)?ada\s+price\b|\bprice\s+of\s+ada\b|\b(?:current|latest)\s+price\b'
-        r'|\btreasury\s+(?:balance|size|amount|holdings?)\b|\b(?:in|of)\s+the\s+(?:cardano\s+)?treasury\s+(?:right\s+)?now\b'
-        r'|\b(?:current|latest)\s+(?:cardano\s+)?treasury\b|\bhow\s+much\s+(?:ada\s+)?is\s+in\s+the\s+(?:cardano\s+)?treasury\b'
-        r'|\b(?:(?:current|latest)\s+)?(?:circulating|current|total)\s+(?:ada\s+)?supply\b'
-        r'|\b(?:(?:current|latest)\s+)?total\s+(?:active\s+|live\s+|delegated\s+)?stake\b'
-        r'|\b(?:current|latest)\s+(?:protocol\s+|governance\s+|network\s+)?parameters?\b'
-        r'|\b(?:current|latest)\s+(?:\w+\s+){0,2}thresholds?\b'
-        r')'
-    )
+    _ROUTE_PROMPT = """Choose which of these APIs are needed to answer the user's message.
 
-    _KB_DETERMINISTIC = re.compile(
-        r'(?i)(?:'
-        r'cip[\s-]?\d+'                           # CIP reference
-        r'|what\s+is\s+(?:a|an)\s+\w+'            # "what is a DRep": a concept
-        r'|how\s+(?:does|do)\s+(?:the\s+|an?\s+)?\w+\s+work'  # "how does (the) staking work"
-        r'|(?:explain|describe)\s+(?:the\s+)?(?:eutxo|plutus|marlowe|ouroboros|shelley|byron|conway|babbage|alonzo|allegra|mary)'
-        r'|documentation\s+(?:about|on|for)'
-        r'|technical\s+(?:specification|note|guide)\b'
-        r')'
-    )
-
-    # "what is the X" is a concept question ("what is the eUTXO model") or a data question ("what is
-    # the latest block", "what is the balance of addr1..."). It only counts for the KB when nothing
-    # in the message points at live data.
-    _KB_WEAK = re.compile(r'(?i)what\s+is\s+the\s+\w+')
-
-    _BOTH_DETERMINISTIC = re.compile(
-        r'(?i)(?:'
-        r'explain\s+(?:this|the|that)\s+(?:transaction|block|governance|proposal|delegation|vote|stake)'
-        r'|(?:show|get)\s+.*\band\b\s+explain'
-        r'|explain\s+.*\band\b\s+(?:show|get)'
-        r'|what\s+does\s+(?:this|that)\s+(?:transaction|block|vote|proposal)\s+mean'
-        r')'
-    )
-
-    # LLM classification prompt — lightweight single-shot classification, not an agent loop
-    _ROUTE_CLASSIFICATION_PROMPT = """Classify this user message into exactly one routing category for a Cardano blockchain assistant.
-
-The assistant has two data sources:
-1. GRIDSCAN — live blockchain data: transactions, blocks, epochs, addresses, stake accounts, pools, delegation, rewards, governance votes, DReps, assets, network stats, and the Midnight Glacier Drop NIGHT redemption (thaw) schedule of an address
-2. KNOWLEDGE_BASE — technical documentation: CIPs, protocol specs, developer guides, Cardano concepts, staking/governance/eUTXO explanations, Plutus/Marlowe smart contracts
-
-Categories:
-- GRIDSCAN_ONLY — needs only live blockchain data (account lookups, transaction details, current epoch, balances, actual rewards, real on-chain state)
-- KB_ONLY — needs only technical documentation (concept explanations, how things work, CIP details, protocol mechanics, development guides)
-- BOTH — needs live data AND documentation together (e.g. "explain this transaction", "show my rewards and explain how they're calculated", combined data+knowledge questions)
-- NONE — greetings, meta questions, or requests that need neither API
+{apis}
 
 {session_context}
 
-Reply with ONLY the category name, nothing else."""
+Reply with ONLY a JSON list of API ids, for example ["{example}"]. List several when the message needs them
+together. Reply [] when it needs none of them (a greeting, or a question about you)."""
 
-    async def _classify_with_llm(self, message: str, session_id: str) -> str:
-        """Use a lightweight LLM call to classify ambiguous routing.
+    def _candidates(self, acc=None) -> list[str]:
+        """The APIs routing chooses from: loaded, allowed for the caller, and not a companion of another such
+        API (a companion comes along with its API)."""
+        allowed = [a for a in self._registry.loaded_api_ids() if acc is None or a in acc.apis]
+        companions = set()
+        for a in allowed:
+            reg = self._registry.registration(a)
+            companions.update(c for c in (reg.companions if reg else []) if c != a)
+        return [a for a in allowed if a not in companions] or allowed
 
-        Returns one of: 'gridscan', 'cardano_kb', 'both', 'none'.
-        Falls back to 'both' on any error (safe default).
-        """
+    def _match_apis(self, msg: str, candidates: list[str]) -> set[str]:
+        """Pattern routing: the one API with a match, if no other API's patterns (match, or weak_match outside
+        another API's match) say the question may be for it too. Otherwise empty: it's not clear-cut."""
+        strong, weak = {}, {}
+        for a in candidates:
+            reg = self._registry.registration(a)
+            if not reg:
+                continue
+            strong[a] = [m.span() for p in reg.match for m in re.finditer(p, msg, re.IGNORECASE)]
+            weak[a] = [m.span() for p in reg.weak_match for m in re.finditer(p, msg, re.IGNORECASE)]
+        matched = {a for a, spans in strong.items() if spans}
+        if len(matched) != 1:
+            return set()
+        maybe = {a for a, spans in weak.items()
+                 if any(not _overlaps(sp, [x for b, xs in strong.items() if b != a for x in xs]) for sp in spans)}
+        return set() if maybe - matched else matched
+
+    async def _route_request(self, message: str, session_id: str) -> set[str]:
+        """Which APIs this message needs, in order: forced (routing.mode fixed), the only one, a
+        routing.together pattern, each API's match patterns, a follow-up reusing the last answer's APIs,
+        then a small model call. Companions and the caller's limits are applied by the caller of this."""
+        candidates = self._candidates(access.current.get())
+        if not candidates:
+            return set()
+        if self.config.routing_mode == "fixed":
+            return {a for a in self.config.routing_apis if a in candidates} or set(candidates)
+        if len(candidates) == 1:
+            return set(candidates)
+
+        msg = message.strip()
+        for rule in self.config.routing_together:
+            if any(re.search(p, msg, re.IGNORECASE) for p in rule["match"]):
+                together = {a for a in rule["apis"] if a in candidates}
+                if together:
+                    logger.info(f"Routing (together): {sorted(together)} — '{msg[:60]}'")
+                    return together
+
+        matched = self._match_apis(msg, candidates)
+        if matched:
+            logger.info(f"Routing (match): {sorted(matched)} — '{msg[:60]}'")
+            return matched
+
         memory = self._context.get_memory(session_id) if self._context.has_session(session_id) else None
-        session_ctx = ""
-        if memory:
-            apis_in_session = set()
-            if memory.tx_hashes or memory.stake_addresses or memory.pool_ids or memory.block_hashes:
-                apis_in_session.add("gridscan")
-            if memory.kb_entry_ids or memory.kb_chunk_ids or memory.kb_concepts:
-                apis_in_session.add("bridgebot_kb")
-            if apis_in_session:
-                ctx_parts = []
-                if "gridscan" in apis_in_session:
-                    ctx_parts.append("Previous conversation involved blockchain data lookups.")
-                if "bridgebot_kb" in apis_in_session:
-                    ctx_parts.append("Previous conversation involved knowledge base queries.")
-                session_ctx = "Session context: " + " ".join(ctx_parts)
+        if memory and _is_follow_up(msg):
+            last = {a for a in memory.last_apis if a in candidates}
+            if last:
+                logger.info(f"Routing (follow-up): {sorted(last)} — '{msg[:60]}'")
+                return last
 
-        prompt = self._ROUTE_CLASSIFICATION_PROMPT.format(
-            session_context=session_ctx if session_ctx else "No previous session context."
-        )
+        return await self._choose_with_model(msg, session_id, candidates)
 
+    async def _choose_with_model(self, message: str, session_id: str, candidates: list[str]) -> set[str]:
+        """One small model call with each API's id, name and description; it answers a JSON list of ids.
+        Unknown ids are dropped; an empty or failed answer means every candidate."""
+        lines = []
+        for a in candidates:
+            reg = self._registry.registration(a)
+            name, desc = (reg.name, reg.description) if reg else (a, "")
+            lines.append(f"- {a}: {name}" + (f" — {desc}" if desc else ""))
+        memory = self._context.get_memory(session_id) if self._context.has_session(session_id) else None
+        last = [a for a in (memory.last_apis if memory else []) if a in candidates]
+        prompt = self._ROUTE_PROMPT.format(
+            apis="\n".join(lines), example=candidates[0],
+            session_context=(f"The previous answer in this conversation used: {', '.join(last)}." if last
+                             else "No previous answer in this conversation."))
         try:
             params = {
-                "messages": [
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": message},
-                ],
-                # Claude 5.x models always think (adaptively) before answering, and the thinking
-                # counts toward max_tokens: with 20 the answer never fit and every classification
-                # fell back to "both". Only the tokens used are billed (typically 5-200 here).
+                "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": message}],
+                # Claude 5.x models always think (adaptively) before answering, and the thinking counts toward
+                # max_tokens: with a tiny limit the answer never fits. Only the tokens used are billed.
                 "max_tokens": 1024,
                 "temperature": 0,
                 "drop_params": True,
             }
-
             request_key = request_api_key.get()
             if self._use_emergent and not request_key:
-                proxy_url = _get_emergent_proxy_url()
                 params["model"] = self.config.model
                 params["api_key"] = self._emergent_key
-                params["api_base"] = proxy_url + "/llm"
+                params["api_base"] = _get_emergent_proxy_url() + "/llm"
                 params["custom_llm_provider"] = "openai"
             else:
                 params["model"] = f"anthropic/{self.config.model}"
                 params["api_key"] = request_key or self.config.anthropic_api_key
-
             response = await litellm.acompletion(**params)
-            classification = response.choices[0].message.content.strip().upper()
-
-            mapping = {
-                "GRIDSCAN_ONLY": "gridscan",
-                "KB_ONLY": "bridgebot_kb",
-                "BOTH": "both",
-                "NONE": "none",
-            }
-            result = mapping.get(classification, "both")
-            logger.info(f"LLM routing classification: '{message[:60]}...' → {result}")
-            return result
-
+            text = response.choices[0].message.content or ""
+            found = re.search(r"\[.*?\]", text, re.DOTALL)
+            ids = json.loads(found.group(0)) if found else []
+            chosen = {a for a in ids if isinstance(a, str) and a in candidates}
         except Exception as e:
-            logger.warning(f"LLM routing classification failed ({e}), defaulting to 'both'")
-            return "both"
+            logger.warning(f"Routing model call failed ({e}); using every API")
+            return set(candidates)
+        logger.info(f"Routing (model): {sorted(chosen) or 'all'} — '{message[:60]}'")
+        return chosen or set(candidates)
 
-    async def _route_request(self, message: str, session_id: str) -> set[str]:
-        """Determine which API(s) to consult for this request.
+    def _shortlisted(self, api_ids) -> list[str]:
+        """Of these APIs, those that have a priority_operations shortlist (their full tool set loads on request)."""
+        return sorted(a for a in api_ids
+                      if (r := self._registry.registration(a)) and r.priority_operations)
 
-        Uses a three-tier strategy:
-        1. Config-forced modes (bypass all classification)
-        2. Deterministic fast-path for unambiguous patterns (no LLM call)
-        3. LLM-guided classification for ambiguous/complex queries
-
-        Returns a set of api_ids: {'gridscan'}, {'cardano_kb'}, or {'gridscan', 'cardano_kb'}.
-        """
-        loaded = set(self._registry.loaded_api_ids())
-        available = loaded & CORE_APIS
-        if not available:
-            # Neither main API is loaded (a non-Cardano config): offer every loaded API until step 4's routing.
-            return loaded
-
-        # Tier 0: Config-forced modes (only ever naming APIs that loaded)
-        routing_mode = self.config.routing_mode
-        forced = {"gridscan_only": {"gridscan"}, "bridgebot_kb_only": {"bridgebot_kb"},
-                  "both": {"gridscan", "bridgebot_kb"}}.get(routing_mode)
-        if forced is not None:
-            return (forced & available) or available
-
-        # Only route if we actually have both APIs
-        if len(available) < 2:
-            return available
-
-        msg = message.strip()
-
-        # Tier 1: Deterministic fast-path — unambiguous patterns
-        both_match = bool(self._BOTH_DETERMINISTIC.search(msg))
-        if both_match:
-            logger.info(f"Routing (deterministic): BOTH — '{msg[:60]}'")
-            return {"gridscan", "bridgebot_kb"}
-
-        gs_spans = [m.span() for m in self._GRIDSCAN_DETERMINISTIC.finditer(msg)]
-        gs_match = bool(gs_spans)
-        # "what is the X" counts for the KB unless it is the data request itself ("what is the latest
-        # block"); a separate concept clause next to a data request makes the message ambiguous.
-        weak = any(not any(s < ge and gs < e for gs, ge in gs_spans)
-                   for s, e in (m.span() for m in self._KB_WEAK.finditer(msg)))
-        kb_strong = bool(self._KB_DETERMINISTIC.search(msg))
-
-        if gs_match and not (kb_strong or weak):
-            logger.info(f"Routing (deterministic): GRIDSCAN — '{msg[:60]}'")
-            return {"gridscan"}
-
-        # A weak "what is the X" match alone is not enough to drop Gridscan ("what is the ADA price?"
-        # is live data); only a strong KB pattern routes to the KB deterministically.
-        if kb_strong and not gs_match:
-            logger.info(f"Routing (deterministic): KB — '{msg[:60]}'")
-            return {"bridgebot_kb"}
-
-        # Both deterministic patterns matched — still ambiguous, fall through to LLM
-        # Neither matched — also ambiguous, fall through to LLM
-
-        # Check follow-up with session context first (cheap, no LLM needed)
-        memory = self._context.get_memory(session_id) if self._context.has_session(session_id) else None
-        if _is_follow_up(msg) and memory:
-            last_api = memory.last_api_consulted
-            if last_api:
-                logger.info(f"Routing (follow-up): {last_api} — '{msg[:60]}'")
-                return {last_api} if last_api != "both" else {"gridscan", "bridgebot_kb"}
-
-        # Tier 2: LLM-guided classification for ambiguous queries
-        classification = await self._classify_with_llm(msg, session_id)
-
-        if classification == "gridscan":
-            return {"gridscan"}
-        elif classification == "bridgebot_kb":
-            return {"bridgebot_kb"}
-        elif classification == "none":
-            # No retrieval needed — present both so the model can decide at tool-call time
-            return {"gridscan", "bridgebot_kb"}
-        else:  # "both" or any fallback
-            return {"gridscan", "bridgebot_kb"}
+    def _api_summary(self, api_id: str) -> tuple[str, str, str]:
+        reg = self._registry.registration(api_id)
+        return (api_id, reg.name if reg else api_id, reg.description if reg else "")
 
     def _with_companion_apis(self, selected: set[str], acc) -> set[str]:
         """Each selected API brings its companions (config: companions) along, when they are loaded and the
@@ -604,6 +540,11 @@ Reply with ONLY the category name, nothing else."""
                 arguments = {}
 
         api_id = tool_def.get("_api_id") or ""
+        acc = access.current.get()
+        if acc is not None and api_id not in acc.apis:
+            payload = {"error": True, "message": f"{tool_name} is not available to this caller."}
+            call = {"endpoint": tool_name, "status_code": 403, "duration_ms": 0, "success": False, "api_id": api_id}
+            return json.dumps(payload), payload, call
         resolved = self._registry.resolve_tool(tool_name)
         client = resolved[0] if resolved else self._registry.get_client(api_id)
         if client is None:
@@ -723,17 +664,22 @@ Reply with ONLY the category name, nothing else."""
         self._context.add_user_message(session_id, actual_message)
 
         # Route to the API(s) this message needs
-        selected_apis = await self._route_request(actual_message, session_id)
+        routed = await self._route_request(actual_message, session_id)
         acc = access.current.get()
         if acc is not None:
             # The caller's limits (access.py) win over routing: never offer an API it may not use.
-            selected_apis = (set(selected_apis) & acc.apis) or set(acc.apis)
-        selected_apis = self._with_companion_apis(selected_apis, acc)
-        # Tool hierarchy: use priority subset for combined routing to reduce token overhead
-        use_priority = len(selected_apis & CORE_APIS) > 1
+            routed = (set(routed) & acc.apis) or (set(self._candidates(acc)) & acc.apis)
+        selected_apis = self._with_companion_apis(routed, acc)
+        # Several APIs routed: each starts with its priority_operations shortlist (load_more_tools opens the rest)
+        use_priority = len(routed) > 1
         active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=use_priority)
-        if use_priority:
-            active_oai_tools.append(_load_more_tools_def(selected_apis & CORE_APIS))
+        shortlisted = self._shortlisted(selected_apis) if use_priority else []
+        if shortlisted:
+            active_oai_tools.append(_load_more_tools_def(shortlisted))
+        # APIs the caller may use that routing didn't select: Claude can add them once (use_more_apis)
+        more_apis = [a for a in self._candidates(acc) if a not in selected_apis]
+        if more_apis:
+            active_oai_tools.append(_use_more_apis_def([self._api_summary(a) for a in more_apis]))
         # Build a focused tool_map for this request
         active_tool_map = {t["name"]: t for t in active_tools}
 
@@ -790,8 +736,7 @@ Reply with ONLY the category name, nothing else."""
                         am["tool_calls"] = tool_calls_in_msg
                     oai_messages.append(am)
 
-        # V2: Track whether we should expand to the other API
-        expanded_once = False
+        used_routed: set[str] = set()      # the routed APIs this answer used (a companion counts as its API)
 
         for iteration in range(self.config.max_tool_calls_per_turn + 1):
             params = self._build_litellm_params(oai_messages, system_prompt, active_oai_tools)
@@ -842,6 +787,28 @@ Reply with ONLY the category name, nothing else."""
                     except json.JSONDecodeError:
                         args = {}
 
+                    if tool_name == USE_MORE_APIS:
+                        wanted = args.get("apis") if isinstance(args, dict) else None
+                        wanted = [a for a in (wanted if isinstance(wanted, list) else []) if a in more_apis]
+                        if wanted:
+                            selected_apis = self._with_companion_apis(selected_apis | set(wanted), acc)
+                            have = {t["function"]["name"] for t in active_oai_tools}
+                            more, more_oai = self._get_tools_for_apis(selected_apis, priority_only=False)
+                            new = {t["name"] for t in more} - have
+                            active_oai_tools = [o for o in active_oai_tools if o["function"]["name"] != USE_MORE_APIS]
+                            active_oai_tools += [o for o in more_oai if o["function"]["name"] in new]
+                            active_tool_map.update({t["name"]: t for t in more})
+                            more_apis = []
+                            system_prompt = self._build_system_prompt(session_id, selected_apis,
+                                                                      priority_mode=use_priority) + id_note
+                            note = f"Added {', '.join(wanted)}: {len(new)} more tools are available now."
+                            logger.info(f"{USE_MORE_APIS}: added {wanted} ({len(new)} tools)")
+                        else:
+                            note = ("No API added: " + (f"use one of {', '.join(more_apis)}." if more_apis
+                                                         else "there are no more APIs for this question."))
+                        oai_messages.append({"role": "tool", "tool_call_id": tc.id, "content": note})
+                        continue
+
                     if tool_name == LOAD_MORE_TOOLS:
                         wanted = args.get("api") if isinstance(args, dict) else None
                         if wanted in selected_apis:
@@ -857,9 +824,19 @@ Reply with ONLY the category name, nothing else."""
                         oai_messages.append({"role": "tool", "tool_call_id": tc.id, "content": note})
                         continue
 
-                    # V2: Update active_tool_map if this tool is from an expanded set
-                    if tool_name not in active_tool_map and tool_name in self._tool_map:
-                        active_tool_map[tool_name] = self._tool_map[tool_name]
+                    # A tool outside the shortlist runs if its API is in play; another API's never does (that is
+                    # what use_more_apis is for, and it keeps the caller's limits).
+                    tdef = self._tool_map.get(tool_name)
+                    if tool_name not in active_tool_map and tdef and tdef.get("_api_id") not in selected_apis:
+                        how = f" Call {USE_MORE_APIS} first." if tdef.get("_api_id") in more_apis else ""
+                        payload = {"error": True, "message": f"{tool_name} is not available for this question.{how}"}
+                        call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False,
+                                "api_id": tdef.get("_api_id") or ""}
+                        tool_calls_made.append({"tool": tool_name, **call, "arguments": args})
+                        oai_messages.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(payload)})
+                        continue
+                    if tool_name not in active_tool_map and tdef:
+                        active_tool_map[tool_name] = tdef
 
                     result_text, payload, call = await self._execute_tool(tool_name, args)
                     api_id = call.get("api_id", "")
@@ -868,9 +845,10 @@ Reply with ONLY the category name, nothing else."""
                     if call["success"]:
                         self._context.remember_api_result(session_id, tool_name, args if isinstance(args, dict) else {},
                                                           payload, api_id=api_id)
-                        # Track which API was consulted in session memory (a companion counts as its API)
+                        # Remember which APIs answered, for follow-ups (a companion counts as its API)
                         memory = self._context.get_memory(session_id)
-                        memory.last_api_consulted = self._companion_of(api_id)
+                        used_routed.add(self._companion_of(api_id))
+                        memory.last_apis = sorted(used_routed)
                         # Knowledge entries (config: transforms: [evidence]) are remembered and attributed
                         reg = self._registry.registration(api_id)
                         if reg and "evidence" in reg.transforms:
@@ -899,45 +877,16 @@ Reply with ONLY the category name, nothing else."""
                 # No tool calls — final response
                 reply_text = message.content or "(no response)"
 
-                # V2: Dynamic API expansion — if the model's response indicates
-                # it needs the other API, expand tools and retry (once only)
-                if not expanded_once and len(selected_apis & CORE_APIS) < 2:
-                    other_api = self._core_loaded() - selected_apis
-                    acc = access.current.get()
-                    if acc is not None:
-                        other_api &= set(acc.apis)
-                    if other_api and self._needs_other_api(reply_text, other_api):
-                        expanded_once = True
-                        # Add the other API's tools — full set for the expanded API
-                        new_api = other_api.pop()
-                        selected_apis.add(new_api)
-                        selected_apis = self._with_companion_apis(selected_apis, acc)
-                        active_tools, active_oai_tools = self._get_tools_for_apis(selected_apis, priority_only=False)
-                        active_tool_map = {t["name"]: t for t in active_tools}
-                        logger.info(f"V2: Dynamically expanding to include '{new_api}'")
-                        # Add a system note and continue the loop
-                        oai_messages.append({"role": "assistant", "content": reply_text})
-                        expansion_note = (
-                            f"You now have access to additional tools from the {new_api.replace('_', ' ').title()} API. "
-                            f"Please use them to provide a more complete answer."
-                        )
-                        oai_messages.append({"role": "user", "content": expansion_note})
-                        system_prompt = self._build_system_prompt(session_id, selected_apis)
-                        system_prompt += id_note
-                        continue
-
                 # In raw mode, override the reply with the actual raw JSON
                 if raw_mode and raw_json_responses:
                     json_blocks = []
                     for rj in raw_json_responses:
-                        api_label = f" [{rj.get('api_id', '')}]" if self._multi_core() else ""
+                        api_label = f" [{rj.get('api_id', '')}]" if len(self._registry.loaded_api_ids()) > 1 else ""
                         json_blocks.append(f"**{rj['endpoint']}{api_label}**\n```json\n{json.dumps(rj['data'], indent=2, default=str)}\n```")
                     reply_text = "\n\n".join(json_blocks)
                 else:
                     reply_text = self._context.expand_references(session_id, reply_text)
 
-                if len(apis_actually_used & CORE_APIS) > 1:
-                    self._context.get_memory(session_id).last_api_consulted = "both"
                 self._context.add_assistant_message(session_id, reply_text)
                 return {
                     "reply": reply_text,
@@ -962,26 +911,6 @@ Reply with ONLY the category name, nothing else."""
             "apis_used": sorted(apis_actually_used),
             "evidence": evidence,
         }
-
-    def _needs_other_api(self, reply_text: str, other_apis: set[str]) -> bool:
-        """Detect if the model's response indicates it needs the other API."""
-        lower = reply_text.lower()
-        if "bridgebot_kb" in other_apis or "knowledge" in other_apis:
-            indicators = [
-                "technical documentation", "knowledge base", "don't have access to documentation",
-                "can't access technical", "protocol specification", "i would need",
-                "for a technical explanation", "documentation would help",
-                "i don't have information about how", "i can't explain the mechanism",
-            ]
-            return any(ind in lower for ind in indicators)
-        if "gridscan" in other_apis:
-            indicators = [
-                "actual blockchain data", "i would need to look up", "can't retrieve",
-                "don't have access to live", "real-time data", "need to query the blockchain",
-                "i can't show you the actual", "would need to fetch",
-            ]
-            return any(ind in lower for ind in indicators)
-        return False
 
     @staticmethod
     def _remember_kb_references(memory: SessionMemory, tool_name: str, payload: Any):
