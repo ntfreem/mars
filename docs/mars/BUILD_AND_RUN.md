@@ -49,13 +49,18 @@ mars-cli --help               # the terminal chat, installed as a command
 
 ## 3. Configure
 
-The agent reads these environment variables:
+The APIs come from a config file: set `MARS_CONFIG=config/cardano.yaml` for the Cardano setup (the
+format is in the [README](../../mars/README.md#config-file)). The Cardano config reads its keys from the
+environment variables below.
 
 | Variable | Required | Default | Used by |
 |---|---|---|---|
+| `MARS_CONFIG` | no, but set it | — | web server: the config file. Without it the Cardano setup is built from these variables (deprecated). |
 | `ANTHROPIC_API_KEY` | yes | — | everything |
 | `GRIDSCAN_API_KEY` | yes (in practice) | — | everything |
-| `AGENT_MODEL` | no | `claude-sonnet-4-5-20250929` | web server only (the CLI uses `--model`) |
+| `CARDANO_KB_BASE_URL`, `CARDANO_KB_API_KEY` | no | — | the knowledge base; left out when the URL is unset |
+| `CARDANO_KB_API_ENABLED`, `MIDNIGHT_API_ENABLED` | no | `true` with `MARS_CONFIG` | set `false` to leave an API out |
+| `AGENT_MODEL` | no | `claude-sonnet-5-5` | web server only (the CLI uses `--model`) |
 | `GRIDSCAN_BASE_URL` | no | `https://ada.api.gridscan.io` | web server only (the CLI uses `--base-url`) |
 | `AGENT_TEST_PORT` | no | `8099` | `python -m mars.server` only |
 | `AGENT_HOST` | no | `127.0.0.1` | `python -m mars.server` only. `0.0.0.0` listens on every network interface. |
@@ -64,6 +69,7 @@ The agent reads these environment variables:
 | `EMERGENT_LLM_KEY` | no | — | Only for the Emergent hosting platform; used only when `ANTHROPIC_API_KEY` is unset |
 
 ```bash
+export MARS_CONFIG=config/cardano.yaml
 export ANTHROPIC_API_KEY=sk-ant-...
 export GRIDSCAN_API_KEY=your-gridscan-key
 ```

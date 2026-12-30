@@ -278,7 +278,9 @@ def test_sessions_are_private_to_each_caller_and_workspace(server):
 
 def test_the_call_log_shows_only_the_callers_own_calls(server):
     srv, c = server
-    client = srv._agent._api
+    from mars.api_client import ApiClient
+    client = ApiClient(base_url="http://gridscan.test", api_id="gridscan")
+    srv._agent.add_api("gridscan", [], client)
     client._call_log.extend([{"tool": "a", "caller": "bridgebot"}, {"tool": "b", "caller": "zendesk-ticket-agent"}])
     assert [x["tool"] for x in c.get("/api/log", headers=H(BB_KEY)).json()["calls"]] == ["a"]
 

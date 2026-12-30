@@ -53,7 +53,7 @@ def test_display_handles_negatives_and_small_amounts():
 
 def test_model_sees_amounts_but_raw_payload_is_unchanged():
     a = MarsAgent(anthropic_api_key="test", gridscan_api_key="test")
-    a._api, a._tool_map = FakeAPI(ADDRESS), {"address": {"name": "address"}}
+    a.add_api("gridscan", [{"name": "address"}], FakeAPI(ADDRESS))
     text, payload, _ = asyncio.run(a._execute_tool("address", {}))
     assert json.loads(text)["amount"][1]["quantity_display"] == "140,498.266830 NIGHT"
     assert payload == ADDRESS and "quantity_display" not in payload["amount"][1]

@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import mars.agent as agent_mod  # noqa: E402
+import mars.agent as agent_mod
+import mars.registry as registry_mod  # noqa: E402
 from mars.agent import MarsAgent  # noqa: E402
 
 TOOL = {"name": "block_latest", "description": "d", "_path": "/api/blocks/latest", "_method": "GET",
@@ -39,12 +40,7 @@ class FakeAPI:
 
 def _agent():
     a = MarsAgent(anthropic_api_key="test", gridscan_api_key="test")
-    a._api = FakeAPI()
-    a._tools = [TOOL]
-    a._tool_map = {"block_latest": TOOL}
-    a._tools_openai_format = [{"type": "function", "function": {"name": "block_latest", "description": "d",
-                                                                "parameters": TOOL["input_schema"]}}]
-    a._initialized = True
+    a.add_api("gridscan", [TOOL], FakeAPI())
     return a
 
 
@@ -114,7 +110,10 @@ def test_concurrent_first_chats_load_the_tools_once(monkeypatch):
     async def acompletion(**params):
         return _reply("done")
 
-    monkeypatch.setattr(agent_mod, "load_openapi_spec", load_spec)
+    monkeypatch.setattr(registry_mod, "load_openapi_spec", load_spec)
+    monkeypatch.setenv("MIDNIGHT_API_ENABLED", "false")      # only Gridscan, as this test is about its tools
+    monkeypatch.delenv("CARDANO_KB_API_KEY", raising=False)
+    monkeypatch.setenv("CARDANO_KB_API_ENABLED", "false")
     monkeypatch.setattr(agent_mod.litellm, "completion", lambda **params: _reply("done"))
     monkeypatch.setattr(agent_mod.litellm, "acompletion", acompletion)
     agent = MarsAgent(anthropic_api_key="test", gridscan_api_key="test")

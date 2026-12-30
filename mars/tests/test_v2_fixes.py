@@ -6,7 +6,8 @@
    load_more_tools tool now does.
 3. The circuit breaker counted 4xx (a mistyped hash) as the API failing, so a few bad lookups
    blocked every session; and half-open let every request through, not one probe.
-4. An API that failed to load still turned on multi-API mode and was routed to with no tools.
+4. An API that failed to load still turned on multi-API mode and was routed to with no tools. Since spec 001
+   there is one path for any number of APIs: a failed API is reported and the others still work.
 5. The KB was registered with no base URL when CARDANO_KB_BASE_URL was missing.
 6. A turn that used both APIs never recorded "both" for follow-ups.
 """
@@ -68,7 +69,6 @@ def _v2_agent(routing_mode="auto"):
             agent._registry._global_tool_map[t["name"]] = (api_id, t)
     agent._tools = tools["gridscan"] + tools["cardano_kb"]
     agent._tool_map = {t["name"]: t for t in agent._tools}
-    agent._v2_mode = True
     agent._initialized = True
     return agent, clients
 
@@ -174,28 +174,26 @@ async def test_half_open_lets_one_probe_through():
 
 # ---- 4. An API that failed to load ----
 
-async def test_failed_api_does_not_turn_on_multi_api_mode(monkeypatch):
-    agent = MarsAgent(config=AgentConfig(anthropic_api_key="t", gridscan_api_key="t"))
+async def test_a_failed_api_is_reported_and_the_others_still_work(tmp_path):
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/v1/ping": {"get": {"operationId": "ping"}}}}))
+    regs = [default_gridscan_registration(), default_cardano_kb_registration()]
+    regs[0].openapi_url, regs[0].openapi_file = "", str(tmp_path / "missing.json")   # can't load
+    regs[1].openapi_file, regs[1].base_url, regs[1].approved_operations = str(good), "http://kb", None
+    agent = MarsAgent(config=AgentConfig(anthropic_api_key="t", api_registrations=regs))
+    await agent.initialize()
+    assert agent.tool_names == ["cardano_kb_ping"]
+    assert agent.registry.get_api("gridscan").healthy is False and not agent.registry.get_tools("gridscan")
+    assert await agent._route_request("show me the latest block", "s") == {"cardano_kb"}
+    await agent.close()
 
-    async def summary():
-        return {"gridscan": {"tools_loaded": 0, "spec_source": "none"},
-                "cardano_kb": {"tools_loaded": 32, "spec_source": "local"}}
-    monkeypatch.setattr(agent._registry, "initialize", summary)
-    spec = {"openapi": "3.0.0", "paths": {"/api/blocks/latest": {"get": {"operationId": "block_latest", "tags": ["Blocks"]}}}}
-    monkeypatch.setattr(agent_mod, "load_openapi_spec", lambda url: spec)
-    await agent._load_tools()
-    assert not agent.v2_mode
-    assert agent.tool_count == 1
 
-
-def test_single_api_mode_reports_gridscan_as_the_api_used(monkeypatch):
-    agent, clients = _v2_agent()
-    agent._v2_mode = False
-    agent._api = clients["gridscan"]
-    tool = dict(agent._tool_map["gridscan_block_latest_api_blocks_latest_get"], _api_id="")  # as V1 builds it
-    agent._tool_map = {tool["name"]: tool}
-    agent._tools_openai_format = []
-    script = [_reply(tool=tool["name"]), _reply("done")]
+def test_a_single_api_reports_itself_as_the_api_used(monkeypatch):
+    agent = MarsAgent(config=AgentConfig(anthropic_api_key="test"))
+    gs = FakeClient("gridscan", {"height": 1})
+    agent.add_api("gridscan", [_tool("gridscan", "block_latest_api_blocks_latest_get", "/api/blocks/latest")], gs)
+    tool = agent.tool_names[0]
+    script = [_reply(tool=tool), _reply("done")]
 
     async def acompletion(**params):
         return script.pop(0)

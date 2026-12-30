@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 
 from mars import MarsAgent, AgentConfig, access
 from mars.agent import collect_evidence, evidence_record
+from mars.config_file import load_config
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mars.server")
@@ -107,6 +108,11 @@ async def startup():
         gridscan_base_url=os.environ.get("GRIDSCAN_BASE_URL", "https://ada.api.gridscan.io"),
         routing_mode=os.environ.get("AGENT_API_ROUTING_MODE", "auto"),
     )
+    config_file = os.environ.get("MARS_CONFIG", "")
+    if config_file:
+        # The file's APIs and agent settings; the Anthropic key and the settings above stay as defaults.
+        config = load_config(config_file, base=config)
+        logger.info(f"Config file: {config_file} ({len(config.api_registrations)} APIs)")
     _agent = MarsAgent(config=config)
     loaded = access.load_callers()
     if loaded:
@@ -263,7 +269,7 @@ async def whoami(request: Request):
 
 
 def _tool(name: str):
-    resolved = _agent.registry.resolve_tool(name) if _agent and _agent.v2_mode else None
+    resolved = _agent.registry.resolve_tool(name) if _agent else None
     return resolved if resolved else (None, None)
 
 
@@ -279,7 +285,7 @@ async def status(request: Request, deep: bool = False):
     out = {"service": "MARS (Multi API Router Service)", "version": app_version(), "revision": os.environ.get("AGENT_REVISION") or None,
            "uptime_seconds": int(time.time() - STARTED_AT), "initialized": _agent._initialized, "apis": {}}
     total = 0
-    for api_id in (_agent.registry.api_ids if _agent.v2_mode else []):
+    for api_id in _agent.registry.api_ids:
         entry = _agent.registry.get_api(api_id)
         if not entry:
             continue
@@ -289,6 +295,11 @@ async def status(request: Request, deep: bool = False):
         total += len(entry.tools)
         out["apis"][api_id] = info
     out["tools_total"] = total
+    # APIs not loaded on purpose (switched off or missing a setting): listed apart, so dashboards that check
+    # every entry under "apis" don't report them as unreachable.
+    out["unavailable"] = _agent.registry.unavailable
+    if _agent.config.agent_name:
+        out["agent"] = _agent.config.agent_name
     if deep:
         caller = _caller(request)
         acc = access.access_for(caller, _workspace(request)) if caller else None
@@ -531,9 +542,9 @@ async def health():
         "initialized": _agent is not None and _agent._initialized,
         "version": "2.0.0",
     }
-    if _agent and _agent.v2_mode:
-        result["v2_mode"] = True
+    if _agent:
         result["apis"] = {}
+        result["unavailable"] = _agent.registry.unavailable
         for api_id in _agent.registry.api_ids:
             entry = _agent.registry.get_api(api_id)
             if entry:

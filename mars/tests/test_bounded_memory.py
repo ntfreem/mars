@@ -102,8 +102,15 @@ def test_call_log_is_capped_but_analytics_count_every_call():
     assert stats["endpoints"]["thing"]["calls"] == 5 and stats["endpoints"]["thing"]["errors"] == 1
 
 
-def test_limits_come_from_agent_config():
-    agent = MarsAgent(config=AgentConfig(anthropic_api_key="t", gridscan_api_key="t",
-                                             session_ttl_seconds=5, max_sessions=7, max_call_log_entries=9))
+def test_limits_come_from_agent_config(tmp_path):
+    import json
+    from mars.config import APIRegistration
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/ping": {"get": {"operationId": "ping"}}}}))
+    reg = APIRegistration(api_id="demo", base_url="http://demo", openapi_file=str(spec))
+    agent = MarsAgent(config=AgentConfig(anthropic_api_key="t", api_registrations=[reg],
+                                         session_ttl_seconds=5, max_sessions=7, max_call_log_entries=9))
     assert agent._context.session_ttl_seconds == 5 and agent._context.max_sessions == 7
-    assert agent._api._call_log.maxlen == 9
+    asyncio.run(agent.initialize())
+    assert agent.registry.get_client("demo")._call_log.maxlen == 9
+    asyncio.run(agent.close())

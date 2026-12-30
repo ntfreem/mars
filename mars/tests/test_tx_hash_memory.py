@@ -48,11 +48,7 @@ class FakeAPI:
 
 def _agent():
     a = MarsAgent(anthropic_api_key="test", gridscan_api_key="test")
-    a._api = FakeAPI()
-    a._tools = list(TOOLS.values())
-    a._tool_map = dict(TOOLS)
-    a._tools_openai_format = [{"type": "function", "function": {"name": n, "description": "d", "parameters": t["input_schema"]}} for n, t in TOOLS.items()]
-    a._initialized = True
+    a.add_api("gridscan", list(TOOLS.values()), FakeAPI())
     return a
 
 

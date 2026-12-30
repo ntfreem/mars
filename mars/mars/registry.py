@@ -65,6 +65,7 @@ class APIRegistry:
         self._config = config
         self._apis: dict[str, APIEntry] = {}
         self._global_tool_map: dict[str, tuple[str, dict]] = {}  # tool_name -> (api_id, tool_def)
+        self._unavailable: dict[str, dict] = {}  # api_id -> {"name", "reason"}: disabled or not configured
         self._init_lock = asyncio.Lock()
         self._initialized = False
 
@@ -80,6 +81,29 @@ class APIRegistry:
             if entry.registration.enabled:
                 result.extend(entry.tools)
         return result
+
+    @property
+    def unavailable(self) -> dict[str, dict]:
+        """APIs that were not loaded on purpose: switched off, or missing a setting. ({api_id: {name, reason}})"""
+        return dict(self._unavailable)
+
+    def loaded_api_ids(self) -> list[str]:
+        """APIs that loaded at least one tool."""
+        return [a for a, e in self._apis.items() if e.registration.enabled and e.tools]
+
+    def add_api(self, api_id: str, tools: list[dict], client, name: str = "") -> None:
+        """Register an API from ready-made tool definitions and a client (anything with ``call_tool``),
+        without loading an OpenAPI description: for embedding MARS with your own client, and for tests."""
+        entry = APIEntry(APIRegistration(api_id=api_id, name=name or api_id))
+        entry.tools = [{"description": "", "input_schema": {"type": "object", "properties": {}}, **t,
+                        "_api_id": t.get("_api_id") or api_id} for t in tools]
+        entry.tool_map = {t["name"]: t for t in entry.tools}
+        entry.client = client
+        entry.healthy = True
+        self._apis[api_id] = entry
+        self._unavailable.pop(api_id, None)
+        self._build_tool_map()
+        self._initialized = True
 
     def get_api(self, api_id: str) -> Optional[APIEntry]:
         return self._apis.get(api_id)
@@ -123,11 +147,18 @@ class APIRegistry:
 
             registrations = self._config.api_registrations
             if not registrations:
+                logger.warning("No APIs configured: building the Cardano setup from environment variables. This "
+                               "fallback is deprecated; set MARS_CONFIG to a config file (see config/cardano.yaml).")
                 registrations = self._build_legacy_registrations()
 
             for reg in registrations:
                 if not reg.enabled:
                     logger.info(f"API '{reg.api_id}' disabled — skipping")
+                    self._unavailable[reg.api_id] = {"name": reg.name or reg.api_id, "reason": "disabled"}
+                    continue
+                if reg.unavailable_reason:
+                    logger.warning(f"API '{reg.api_id}' skipped: {reg.unavailable_reason}")
+                    self._unavailable[reg.api_id] = {"name": reg.name or reg.api_id, "reason": reg.unavailable_reason}
                     continue
                 entry = APIEntry(reg)
                 try:
@@ -139,22 +170,24 @@ class APIRegistry:
                     entry.healthy = False
                     self._apis[reg.api_id] = entry
 
-            # Build global tool map (detect collisions)
-            self._global_tool_map.clear()
-            for api_id, entry in self._apis.items():
-                for tool in entry.tools:
-                    name = tool["name"]
-                    if name in self._global_tool_map:
-                        existing_api = self._global_tool_map[name][0]
-                        logger.warning(
-                            f"Tool name collision: '{name}' exists in both "
-                            f"'{existing_api}' and '{api_id}' — keeping '{existing_api}'"
-                        )
-                    else:
-                        self._global_tool_map[name] = (api_id, tool)
-
+            self._build_tool_map()
             self._initialized = True
             return self._summary()
+
+    def _build_tool_map(self) -> None:
+        """Map every tool name to its API, keeping the first on a name collision."""
+        self._global_tool_map.clear()
+        for api_id, entry in self._apis.items():
+            for tool in entry.tools:
+                name = tool["name"]
+                if name in self._global_tool_map:
+                    existing_api = self._global_tool_map[name][0]
+                    logger.warning(
+                        f"Tool name collision: '{name}' exists in both "
+                        f"'{existing_api}' and '{api_id}' — keeping '{existing_api}'"
+                    )
+                else:
+                    self._global_tool_map[name] = (api_id, tool)
 
     def _build_legacy_registrations(self) -> list[APIRegistration]:
         """Build API registrations from V1 config fields (backward compatibility)."""
@@ -262,6 +295,7 @@ class APIRegistry:
             auth_header_value_prefix=reg.auth_header_value_prefix,
             api_id=reg.api_id,
             extra_headers=reg.extra_headers,
+            max_log_entries=self._config.max_call_log_entries,
         )
 
         entry.healthy = True
@@ -279,8 +313,12 @@ class APIRegistry:
             return {"status": "not_configured", "detail": f"API '{api_id}' has no base_url configured"}
 
         try:
-            # Try a lightweight health endpoint
-            if api_id == "cardano_kb":
+            # A health check set in the config file wins; otherwise the built-in one for this API.
+            reg = entry.registration
+            if reg.health_url or reg.health_path:
+                url = reg.health_url or f"{reg.base_url}{reg.health_path}"
+                resp = await entry.client._client.get(url, headers=reg.extra_headers or None, timeout=5)
+            elif api_id == "cardano_kb":
                 resp = await entry.client._client.get(
                     f"{entry.registration.base_url}/v1/health",
                     timeout=5,

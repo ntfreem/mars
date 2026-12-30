@@ -1,0 +1,75 @@
+# MARS config: Cardano (spec 001). The same three APIs MARS builds from environment variables when no config
+# file is given. Use it with:  MARS_CONFIG=config/cardano.yaml
+#
+# Secrets stay in the environment: ${VAR} is replaced from it, ${VAR:-default} falls back to the default.
+# An API whose required variable is missing is skipped and listed under "unavailable" in /api/status.
+
+agent:
+  name: Cardano assistant
+  model: ${AGENT_MODEL:-claude-sonnet-5-5}
+  max_tool_rounds: 10
+  # instructions: not set, so MARS keeps its built-in Cardano instructions (until step 3 adds plug-ins).
+
+apis:
+  # Live Cardano chain data. Needs GRIDSCAN_API_KEY.
+  - id: gridscan
+    name: Gridscan API
+    description: >-
+      Cardano blockchain data: transactions, blocks, epochs, addresses, stake accounts, native assets, tokens,
+      stake pools, delegation, rewards, governance, DReps, proposals, voting, and network statistics. Use for any
+      question about actual on-chain activity or state.
+    base_url: ${GRIDSCAN_BASE_URL:-https://ada.api.gridscan.io}
+    openapi: https://ada.api.gridscan.io/api/openapi.json
+    auth: {header: x-project-id, key: "${GRIDSCAN_API_KEY}"}
+    operations:
+      exclude: [public_signup_api_signup_post]     # a write endpoint
+    rate_limit_per_minute: 50
+    timeout: 30
+
+  # The knowledge base (bridgebot-kb-api). Loaded when CARDANO_KB_BASE_URL is set; switch it off with
+  # CARDANO_KB_API_ENABLED=false. With per-caller keys (AGENT_CALLERS_FILE) the key comes from the caller's tier.
+  - id: cardano_kb
+    name: Cardano Knowledge Base
+    description: >-
+      Cardano technical documentation, Cardano Improvement Proposals (CIPs), protocol specifications, developer
+      guides, staking explanations, governance documentation, eUTXO model, smart contracts, Plutus, and Cardano
+      ecosystem knowledge. Use for technical explanations, 'how does X work', 'what is Y', or CIP references.
+    enabled: ${CARDANO_KB_API_ENABLED:-true}
+    base_url: ${CARDANO_KB_BASE_URL}
+    openapi:
+      url: ${CARDANO_KB_OPENAPI_URL:-}
+      file: ${CARDANO_KB_OPENAPI_FILE:-../specs/cardano-kb-openapi.json}
+    auth: {header: X-API-Key, key: "${CARDANO_KB_API_KEY:-}"}
+    operations:
+      allow: [search, searchHybrid, searchBm25, searchSemantic, searchExact, searchPhrase, searchCode, searchBatch,
+              getCip, getEntry, getChunk, listEntryParts, reconstructEntry, batchGetEntries, batchGetChunks,
+              listEntries, listChunks, listFaqs, listTechnicalNotes, similarChunks, relatedEntries,
+              getEntryProvenance, getChunkProvenance, listSources, getSource, listCategories, listTags,
+              listSearchMethods, getCapabilities, getFreshness, listVectorSpaces, getLogicalSchema]
+      exclude: [searchByVector, exportEntries, metrics]
+    health: {path: /v1/health}
+
+  # Midnight Glacier Drop redemption (thaw) schedule. Public, no key; switch it off with MIDNIGHT_API_ENABLED=false.
+  - id: midnight
+    name: Midnight Glacier Drop redemption
+    description: >-
+      The NIGHT redemption (thaw) schedule of a Cardano address that claimed in the Midnight Glacier Drop: each
+      thaw's amount, date, status and redemption transaction.
+    enabled: ${MIDNIGHT_API_ENABLED:-true}
+    base_url: ${MIDNIGHT_BASE_URL:-https://mainnet.prod.gd.midnighttge.io}
+    openapi: ../specs/midnight-thaw-openapi.json
+    # The redemption site's API refuses requests that don't look like they come from the redemption site.
+    headers:
+      accept: "application/json, text/plain, */*"
+      accept-language: "en-US,en;q=0.9"
+      origin: https://redeem.midnight.gd
+      referer: https://redeem.midnight.gd/
+      sec-fetch-dest: empty
+      sec-fetch-mode: cors
+      sec-fetch-site: cross-site
+      user-agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+    operations:
+      allow: [getThawSchedule]
+    rate_limit_per_minute: 30
+    timeout: 15
+    health: {url: "${MIDNIGHT_BASE_URL:-https://mainnet.prod.gd.midnighttge.io}"}

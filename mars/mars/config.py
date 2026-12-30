@@ -39,6 +39,13 @@ class APIRegistration:
     excluded_operations: list = field(default_factory=list)
     included_tags: Optional[list] = None
 
+    # --- Health check (empty = the built-in check for this API) ---
+    health_url: str = ""                 # full URL to GET
+    health_path: str = ""                # path under base_url to GET
+
+    # --- Set by the config file loader ---
+    unavailable_reason: str = ""         # why this API can't load (e.g. a missing variable); it is then skipped
+
 
 # Default Gridscan API registration
 def default_gridscan_registration() -> APIRegistration:
@@ -191,6 +198,9 @@ KB_PRIORITY_OPERATIONS = frozenset({
 @dataclass
 class AgentConfig:
     """Configuration for the Gridscan AI Agent (V2: multi-API)."""
+
+    # --- Identity (from the config file's agent.name; shown by /api/status) ---
+    agent_name: str = ""
 
     # --- LLM ---
     anthropic_api_key: str = ""

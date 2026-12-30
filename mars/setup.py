@@ -27,6 +27,7 @@ setup(
         "fastapi>=0.100.0",
         "uvicorn>=0.23.0",
         "pydantic>=2.0.0",
+        "pyyaml>=6.0",
     ],
     extras_require={
         "dev": ["pytest", "pytest-asyncio", "black", "ruff"],
