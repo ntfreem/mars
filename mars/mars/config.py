@@ -49,6 +49,8 @@ class APIRegistration:
     companions: list = field(default_factory=list)   # APIs offered whenever this one is
     transforms: list = field(default_factory=list)   # named transforms of its results (built in, or from plug-ins)
     access: str = ""                     # an access policy: "" (callers' API list only) or "workspace_knowledge"
+    match: list = field(default_factory=list)       # regexes: a question matching one is for this API
+    weak_match: list = field(default_factory=list)  # regexes: may be for this API (stops another being chosen alone)
     key_by_tier: dict = field(default_factory=dict)  # per-caller key by tier ({"public": ..., "full": ...})
 
     # --- Set by the config file loader ---
@@ -99,7 +101,9 @@ class AgentConfig:
     # variables (deprecated; see config_file.legacy_config).
     api_registrations: list = field(default_factory=list)
     plugins: list = field(default_factory=list)  # [name] or [{name: options}], e.g. ["cardano"]
-    routing_mode: str = "auto"  # "auto", "gridscan_only", "bridgebot_kb_only", "both" (until step 4)
+    routing_mode: str = "auto"  # "auto": choose per question; "fixed": always routing_apis
+    routing_apis: list = field(default_factory=list)      # the APIs for mode "fixed"
+    routing_together: list = field(default_factory=list)  # [{"apis": [...], "match": [regex, ...]}]
 
 
 
@@ -114,23 +118,4 @@ RULES:
 4. When the user asks for raw data or JSON, include the complete response in a code block.
 5. If an API call returns an error, say what happened plainly.
 6. Keep answers concise. When unsure which tool fits, say what you can look up and ask.
-"""
-
-
-# Routing between the Cardano chain API and the knowledge base (replaced by general routing in step 4).
-ROUTING_PREAMBLE = """You are a Cardano intelligence assistant with access to two complementary APIs:
-
-1. **Gridscan API** — Live Cardano blockchain data: transactions, blocks, addresses, staking,
-   governance, assets, and network statistics. Use for any question about actual on-chain state.
-
-2. **Cardano Knowledge Base** — Technical documentation, CIPs, protocol specifications,
-   developer guides, and ecosystem knowledge. Use for explanations, "how does X work", or CIP details.
-
-You must determine which API(s) to consult for each request:
-- Blockchain data questions → Gridscan only
-- Technical/conceptual questions → Knowledge Base only
-- Questions needing both data and explanation → Both APIs
-- Follow-up questions → Use session context, fetch more if needed
-
-When both APIs are used, combine their information into one coherent response.
 """

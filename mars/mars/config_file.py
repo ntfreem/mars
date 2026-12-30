@@ -32,12 +32,12 @@ from mars.plugins import parse_plugins, transform_names
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _API_ID = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 
-AGENT_KEYS = {"name", "model", "max_tokens", "temperature", "max_tool_rounds", "instructions", "plugins"}
+AGENT_KEYS = {"name", "model", "max_tokens", "temperature", "max_tool_rounds", "instructions", "plugins",
+              "routing"}
 API_KEYS = {"id", "name", "description", "enabled", "base_url", "openapi", "auth", "headers", "operations",
             "rate_limit_per_minute", "timeout", "health", "instructions", "priority_operations", "companions",
-            "transforms", "access"}
-# In the spec's config format but not built yet: refused, so nobody thinks they already work.
-PLANNED = {"agent": {"routing": 4}, "api": {"match": 4}}
+            "transforms", "access", "match", "weak_match"}
+ROUTING_MODES = ("auto", "fixed")
 ACCESS_POLICIES = {"workspace_knowledge"}
 TIERS = ("public", "full")
 BUNDLED_CARDANO = Path(__file__).resolve().parents[1] / "config" / "cardano.yaml"
@@ -129,10 +129,51 @@ def _text(where: str, value: Any, base: Path) -> str:
     raise ConfigError(f"{where}: must be text, or {{file: path}}")
 
 
+def _patterns(where: str, value: Any) -> list:
+    """Regular expressions (matched case-insensitively), checked here so a bad one names its field."""
+    pats = _str_list(where, value)
+    for i, p in enumerate(pats):
+        try:
+            re.compile(p)
+        except re.error as e:
+            raise ConfigError(f"{where}[{i}]: not a valid regular expression ({e})") from None
+    return pats
+
+
+def _routing(where: str, raw: Any, known: set) -> tuple[str, list, list]:
+    """agent.routing: {mode: auto|fixed, apis: [...], together: [{apis: [...], match: [...]}]}."""
+    raw = _mapping(where, raw)
+    _check_keys(where, raw, {"mode", "apis", "together"}, {})
+    mode = str(raw.get("mode") or "auto")
+    if mode not in ROUTING_MODES:
+        raise ConfigError(f"{where}.mode: must be one of {', '.join(ROUTING_MODES)} (got {mode!r})")
+    apis = _str_list(f"{where}.apis", raw.get("apis"))
+    for a in apis:
+        if a not in known:
+            raise ConfigError(f"{where}.apis: {a!r} is not an API in this file")
+    if mode == "fixed" and not apis:
+        raise ConfigError(f"{where}.apis: required with mode fixed")
+    together = []
+    if raw.get("together") is not None and not isinstance(raw["together"], list):
+        raise ConfigError(f"{where}.together: must be a list of {{apis: [...], match: [...]}}")
+    for i, rule in enumerate(raw.get("together") or []):
+        w = f"{where}.together[{i}]"
+        rule = _mapping(w, rule)
+        _check_keys(w, rule, {"apis", "match"}, {})
+        rule_apis = _str_list(f"{w}.apis", rule.get("apis"))
+        if len(rule_apis) < 2 or any(a not in known for a in rule_apis):
+            raise ConfigError(f"{w}.apis: two or more APIs in this file")
+        match = _patterns(f"{w}.match", rule.get("match"))
+        if not match:
+            raise ConfigError(f"{w}.match: required")
+        together.append({"apis": rule_apis, "match": match})
+    return mode, apis, together
+
+
 def _api(where: str, raw: Any, base: Path, env=None) -> APIRegistration:
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: must be a mapping")
-    _check_keys(where, raw, API_KEYS, PLANNED["api"])
+    _check_keys(where, raw, API_KEYS, {})
     api_id = raw.get("id")
     if not isinstance(api_id, str) or not _API_ID.match(api_id):
         raise ConfigError(f"{where}.id: required; lowercase letters, digits and _, starting with a letter (got {api_id!r})")
@@ -196,6 +237,8 @@ def _api(where: str, raw: Any, base: Path, env=None) -> APIRegistration:
     reg.access = str(data.get("access") or "")
     if reg.access and reg.access not in ACCESS_POLICIES:
         raise ConfigError(f"{where}.access: unknown policy {reg.access!r} (known: {', '.join(sorted(ACCESS_POLICIES))})")
+    reg.match = _patterns(f"{where}.match", raw.get("match"))          # not ${VAR}-substituted
+    reg.weak_match = _patterns(f"{where}.weak_match", raw.get("weak_match"))
     if reg.key_by_tier and not reg.access:
         raise ConfigError(f"{where}.auth.key_by_tier: needs an access policy (access: workspace_knowledge)")
 
@@ -227,7 +270,7 @@ def load_config(path: str | os.PathLike, base: AgentConfig | None = None, env=No
 
     cfg = base or AgentConfig()
     agent = _mapping("agent", raw.get("agent"))
-    _check_keys("agent", agent, AGENT_KEYS, PLANNED["agent"])
+    _check_keys("agent", agent, AGENT_KEYS, {})
     missing: list = []
     agent = _sub(agent, missing, env)
     if missing:
@@ -240,6 +283,7 @@ def load_config(path: str | os.PathLike, base: AgentConfig | None = None, env=No
     instructions = _text("agent.instructions", agent.get("instructions"), file.parent.resolve())
     if instructions and (agent_settings or not cfg.system_prompt):
         cfg.system_prompt = instructions
+    agent_raw_routing = agent.get("routing")
     if not agent_settings:
         agent = {}
     if agent.get("name"):
@@ -279,6 +323,10 @@ def load_config(path: str | os.PathLike, base: AgentConfig | None = None, env=No
         chain = options.get("chain_api")
         if chain is not None and chain not in seen:
             raise ConfigError(f"agent.plugins: {name}.chain_api: {chain!r} is not an API in this file")
+    mode, fixed, together = _routing("agent.routing", agent_raw_routing, seen)
+    cfg.routing_together = together
+    if agent_settings:
+        cfg.routing_mode, cfg.routing_apis = mode, fixed
     cfg.api_registrations = regs
     return cfg
 
@@ -288,6 +336,11 @@ LEGACY_NAMES = {"CARDANO_KB_BASE_URL": "BRIDGEBOT_KB_URL", "CARDANO_KB_API_KEY":
                 "CARDANO_KB_OPENAPI_URL": "BRIDGEBOT_KB_OPENAPI_URL", "CARDANO_KB_OPENAPI_FILE": "BRIDGEBOT_KB_OPENAPI_FILE",
                 "CARDANO_KB_API_KEY_PUBLIC": "BRIDGEBOT_KB_API_KEY_PUBLIC",
                 "CARDANO_KB_API_KEY_FULL": "BRIDGEBOT_KB_API_KEY_FULL"}
+
+
+# AGENT_API_ROUTING_MODE's values before step 4, as fixed API lists.
+LEGACY_ROUTING_MODES = {"gridscan_only": ["gridscan"], "cardano_kb_only": ["bridgebot_kb"],
+                        "bridgebot_kb_only": ["bridgebot_kb"], "both": ["gridscan", "bridgebot_kb"]}
 
 
 def legacy_config(base: AgentConfig) -> AgentConfig:
@@ -314,4 +367,9 @@ def legacy_config(base: AgentConfig) -> AgentConfig:
             reg.request_timeout = base.request_timeout
             reg.excluded_operations = list(base.excluded_endpoints)
             reg.included_tags = base.included_tags
+    fixed = LEGACY_ROUTING_MODES.get(base.routing_mode)
+    if fixed:                                       # AGENT_API_ROUTING_MODE's old values
+        cfg.routing_mode, cfg.routing_apis = "fixed", list(fixed)
+    elif base.routing_mode not in ROUTING_MODES:
+        cfg.routing_mode = "auto"
     return cfg

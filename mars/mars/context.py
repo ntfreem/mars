@@ -20,8 +20,8 @@ class SessionMemory:
     kb_source_urls: list[str] = field(default_factory=list)     # source/provenance URLs
     kb_concepts: list[str] = field(default_factory=list)        # document titles, categories, technical terms
 
-    # Cross-API context
-    last_api_consulted: str = ""  # an API id, or "both"
+    # The APIs the last answer used (a companion counts as the API it came with): follow-ups reuse them
+    last_apis: list = field(default_factory=list)
 
     # Each plug-in's per-session state, by plug-in name
     plugins: dict = field(default_factory=dict)
@@ -57,6 +57,15 @@ class SessionMemory:
             self.kb_concepts.remove(concept)
         self.kb_concepts.insert(0, concept)
         del self.kb_concepts[20:]
+
+    @property
+    def last_api_consulted(self) -> str:
+        """last_apis as text: one id, or several joined with ", " (empty before any call)."""
+        return ", ".join(self.last_apis)
+
+    @last_api_consulted.setter
+    def last_api_consulted(self, value: str) -> None:
+        self.last_apis = [a.strip() for a in value.split(",") if a.strip()]
 
     def get_context_summary(self) -> str:
         """A text summary of what the session remembers, for the system prompt. Plug-in state with a
