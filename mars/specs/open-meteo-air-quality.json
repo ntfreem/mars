@@ -1,0 +1,94 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Open-Meteo Air Quality",
+    "version": "1",
+    "description": "Air pollution and pollen, current and forecast up to 7 days. Free for non-commercial use; see https://open-meteo.com/en/terms."
+  },
+  "paths": {
+    "/v1/air-quality": {
+      "get": {
+        "operationId": "getAirQuality",
+        "summary": "Air quality and pollen for a location: current and hourly forecast.",
+        "parameters": [
+          {
+            "name": "latitude",
+            "in": "query",
+            "required": true,
+            "description": "Latitude in degrees (from places_searchPlaces).",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "longitude",
+            "in": "query",
+            "required": true,
+            "description": "Longitude in degrees (from places_searchPlaces).",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "current",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated current variables, e.g. european_aqi,us_aqi,pm2_5,pm10,ozone,nitrogen_dioxide,sulphur_dioxide,carbon_monoxide,dust,uv_index.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hourly",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated hourly variables: the same, plus pollen in Europe: alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "timezone",
+            "in": "query",
+            "required": false,
+            "description": "Time zone for times and daily values. Use auto (the place's own).",
+            "schema": {
+              "type": "string",
+              "default": "auto"
+            }
+          },
+          {
+            "name": "forecast_days",
+            "in": "query",
+            "required": false,
+            "description": "Days of forecast, 1-7 (default 5).",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 7
+            }
+          },
+          {
+            "name": "past_days",
+            "in": "query",
+            "required": false,
+            "description": "Also return this many past days, 0-92.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 92
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON"
+          },
+          "400": {
+            "description": "{error: true, reason}"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,80 @@
+# MARS config: weather (spec 001). A second example, to show MARS isn't tied to Cardano:
+#
+#   MARS_CONFIG=config/weather.yaml uvicorn mars.server:app --port 8099
+#
+# Open-Meteo's public APIs (https://open-meteo.com): no keys, free for non-commercial use. Only the
+# Anthropic key is needed. The OpenAPI descriptions are small files in specs/, written for this example
+# (Open-Meteo doesn't publish them as JSON).
+#
+# Three APIs are routed between (forecast, history, air quality). places finds coordinates for all
+# three and comes along with whichever is chosen (companions), so it's never routed to by itself.
+
+agent:
+  name: Weather assistant
+  model: ${AGENT_MODEL:-claude-sonnet-5-5}
+  max_tool_rounds: 8
+  instructions: {file: weather/instructions.md}
+  # No plug-ins: nothing here needs domain logic beyond the APIs and the instructions.
+  routing:
+    together:
+      # "the weather and the air quality in Lyon" needs both without asking the model.
+      - apis: [forecast, air]
+        match: ['\bweather\b.*\bair\s+quality\b', '\bair\s+quality\b.*\bweather\b']
+
+apis:
+  - id: places
+    name: Place search
+    description: Finds a place by name and returns its coordinates, country, region and time zone.
+    base_url: https://geocoding-api.open-meteo.com
+    openapi: ../specs/open-meteo-geocoding.json
+    rate_limit_per_minute: 60
+    timeout: 15
+    health: {url: "https://geocoding-api.open-meteo.com/v1/search?name=Paris&count=1"}
+
+  - id: forecast
+    name: Weather forecast
+    description: >-
+      Current weather and the forecast up to 16 days ahead for any place: temperature, rain, snow, wind,
+      cloud, humidity, UV, sunrise and sunset. Also the last few weeks (past_days).
+    base_url: https://api.open-meteo.com
+    openapi: ../specs/open-meteo-forecast.json
+    companions: [places]
+    # Patterns (case-insensitive) that mean the question is about now or the coming days.
+    match:
+      - '\b(?:forecast|tomorrow|tonight|this\s+(?:weekend|week|afternoon|evening)|next\s+(?:week|few\s+days|\d+\s+days))\b'
+      - '\bwill\s+it\s+(?:rain|snow|be\s+(?:sunny|windy|cold|hot|warm))\b'
+      - '\b(?:current(?:ly)?|right\s+now)\b.*\b(?:temperature|weather|conditions|wind|raining)\b'
+      - '\b(?:sunrise|sunset)\b'
+    rate_limit_per_minute: 60
+    timeout: 15
+    health: {url: "https://api.open-meteo.com/v1/forecast?latitude=0&longitude=0&current=temperature_2m"}
+
+  - id: history
+    name: Historical weather
+    description: >-
+      Observed weather for any place from 1940 until about five days ago: daily temperatures, rain, snow,
+      wind and sunshine for past dates, months and years, and comparisons between them.
+    base_url: https://archive-api.open-meteo.com
+    openapi: ../specs/open-meteo-archive.json
+    companions: [places]
+    match:
+      - '\b(?:last|past)\s+(?:year|month|winter|summer|spring|autumn|fall|decade)\b'
+      - '\b(?:19[4-9]\d|20[0-2]\d)\b'                    # a year, or a date in one
+      - '\b(?:historical|historically|on\s+record|record\s+(?:high|low))\b'
+    timeout: 30
+    health: {url: "https://archive-api.open-meteo.com/v1/archive?latitude=0&longitude=0&start_date=2020-01-01&end_date=2020-01-01&daily=temperature_2m_max"}
+
+  - id: air
+    name: Air quality
+    description: >-
+      Air pollution and pollen for any place, now and up to 7 days ahead: European and US air quality
+      index, PM2.5, PM10, ozone, nitrogen dioxide, dust, and alder, birch, grass and ragweed pollen.
+    base_url: https://air-quality-api.open-meteo.com
+    openapi: ../specs/open-meteo-air-quality.json
+    companions: [places]
+    match:
+      - '\bair\s+quality\b'
+      - '\b(?:aqi|pm\s?2[.,]5|pm\s?10|pollution|pollen|hay\s*fever|ozone|smog|nitrogen\s+dioxide)\b'
+    rate_limit_per_minute: 60
+    timeout: 15
+    health: {url: "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=0&longitude=0&current=european_aqi"}

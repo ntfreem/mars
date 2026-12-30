@@ -1,0 +1,133 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Open-Meteo Historical Weather",
+    "version": "1",
+    "description": "Observed weather from 1940 until about five days ago. Free for non-commercial use; see https://open-meteo.com/en/terms."
+  },
+  "paths": {
+    "/v1/archive": {
+      "get": {
+        "operationId": "getHistoricalWeather",
+        "summary": "Past weather for a location between two dates.",
+        "parameters": [
+          {
+            "name": "latitude",
+            "in": "query",
+            "required": true,
+            "description": "Latitude in degrees (from places_searchPlaces).",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "longitude",
+            "in": "query",
+            "required": true,
+            "description": "Longitude in degrees (from places_searchPlaces).",
+            "schema": {
+              "type": "number"
+            }
+          },
+          {
+            "name": "start_date",
+            "in": "query",
+            "required": true,
+            "description": "First day, YYYY-MM-DD (from 1940-01-01).",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "end_date",
+            "in": "query",
+            "required": true,
+            "description": "Last day, YYYY-MM-DD; about five days ago at the latest.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "daily",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated daily variables, e.g. weather_code,temperature_2m_max,temperature_2m_min,temperature_2m_mean,precipitation_sum,snowfall_sum,wind_speed_10m_max,sunshine_duration.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hourly",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated hourly variables, e.g. temperature_2m,precipitation,wind_speed_10m. Use daily for ranges longer than a few days.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "timezone",
+            "in": "query",
+            "required": false,
+            "description": "Time zone for times and daily values. Use auto (the place's own).",
+            "schema": {
+              "type": "string",
+              "default": "auto"
+            }
+          },
+          {
+            "name": "temperature_unit",
+            "in": "query",
+            "required": false,
+            "description": "celsius (default) or fahrenheit.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "celsius",
+                "fahrenheit"
+              ]
+            }
+          },
+          {
+            "name": "wind_speed_unit",
+            "in": "query",
+            "required": false,
+            "description": "kmh (default), ms, mph or kn.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "kmh",
+                "ms",
+                "mph",
+                "kn"
+              ]
+            }
+          },
+          {
+            "name": "precipitation_unit",
+            "in": "query",
+            "required": false,
+            "description": "mm (default) or inch.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "mm",
+                "inch"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON"
+          },
+          "400": {
+            "description": "{error: true, reason}"
+          }
+        }
+      }
+    }
+  }
+}

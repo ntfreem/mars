@@ -431,13 +431,11 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
                     selected.add(c)
         return selected
 
-    def _companion_of(self, api_id: str) -> str:
-        """The API that brings this one along as a companion, or the API itself."""
-        for other in self._registry.api_ids:
-            reg = self._registry.registration(other)
-            if reg and api_id in reg.companions:
-                return other
-        return api_id
+    def _companion_of(self, api_id: str, in_play=None) -> str:
+        """The API that brings this one along as a companion (preferring one in play), or the API itself."""
+        owners = [o for o in self._registry.api_ids
+                  if (reg := self._registry.registration(o)) and api_id in reg.companions]
+        return next((o for o in owners if in_play and o in in_play), owners[0] if owners else api_id)
 
     def _get_tools_for_apis(self, api_ids: set[str], priority_only: bool = False) -> tuple[list[dict], list[dict]]:
         """Get tool lists (internal + OpenAI format) for the selected APIs.
@@ -847,7 +845,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
                                                           payload, api_id=api_id)
                         # Remember which APIs answered, for follow-ups (a companion counts as its API)
                         memory = self._context.get_memory(session_id)
-                        used_routed.add(self._companion_of(api_id))
+                        used_routed.add(self._companion_of(api_id, selected_apis))
                         memory.last_apis = sorted(used_routed)
                         # Knowledge entries (config: transforms: [evidence]) are remembered and attributed
                         reg = self._registry.registration(api_id)
