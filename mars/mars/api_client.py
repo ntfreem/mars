@@ -284,12 +284,7 @@ class ApiClient:
 
         start = time.monotonic()
         try:
-            if method == "GET":
-                resp = await self._client.get(url, params=query_params, headers=headers)
-            elif method == "POST":
-                resp = await self._client.post(url, params=query_params, headers=headers, json=body_data)
-            else:
-                resp = await self._client.request(method, url, params=query_params, headers=headers, json=body_data or None)
+            resp = await self._send(method, url, query_params, headers, body_data)
 
             duration_ms = int((time.monotonic() - start) * 1000)
 
@@ -363,6 +358,14 @@ class ApiClient:
             await self.circuit_breaker.record_success()
 
         return result
+
+    async def _send(self, method: str, url: str, params: dict, headers: dict, body: dict) -> httpx.Response:
+        """Send one request (a workspace API's client replaces this with its safe fetch)."""
+        if method == "GET":
+            return await self._client.get(url, params=params, headers=headers)
+        if method == "POST":
+            return await self._client.post(url, params=params, headers=headers, json=body)
+        return await self._client.request(method, url, params=params, headers=headers, json=body or None)
 
     @staticmethod
     def is_api_failure(status_code: int) -> bool:

@@ -66,6 +66,7 @@ class AgentConfig:
 
     # --- LLM ---
     anthropic_api_key: str = ""
+    require_caller_key: bool = False  # never use a key of this server's own: each request brings one (spec 002)
     model: str = "claude-sonnet-5-5"  # claude-sonnet-4-5-20250929 was retired on 2026-11-30
     max_tokens: int = 4096
     temperature: float = 0.1  # Low for factual API data

@@ -115,6 +115,10 @@ Errors:
 | `DELETE /api/sessions/{id}` | Clears a session's history and memory |
 | `GET /api/log` | The last 100 API calls (with a callers file, only this caller's) |
 | `GET /api/analytics` | Calls, errors and latency per endpoint, since the server started |
+| `PUT /api/workspaces/{ws}/apis` | Replaces a workspace's set of APIs (see [Workspace API sets](#workspace-api-sets)). |
+| `GET /api/workspaces/{ws}/apis` | The set MARS holds for a workspace: version, ready-made ids, each own API's tools and state. Never a key. |
+| `DELETE /api/workspaces/{ws}/apis` | Forgets a workspace's set. |
+| `POST /api/openapi/preview` | The operations in an OpenAPI description (`{base_url, openapi: {url} or {document}}`), each with `usable` (GET only). Stores nothing. |
 
 Interactive docs for all of these are at `http://localhost:8099/docs`.
 
@@ -166,6 +170,46 @@ Use a generous client timeout (60–120 s). One message can trigger several API 
 A browser page on another site can only call the agent if that site's origin is listed in
 `AGENT_CORS_ORIGINS`. Even then, the key would be visible to anyone using that page. For a public
 web app, call the agent from your app's backend instead, and keep the key there.
+
+### Workspace API sets
+
+A caller that serves several workspaces (BridgeBot) can give each workspace its own set of APIs. Its
+callers-file entry needs `"manage_workspace_apis": true`, and it may manage only its own workspaces.
+
+```json
+PUT /api/workspaces/ws-1/apis
+{"version": "3f9a…",
+ "ready_made": ["bridgebot_kb", {"id": "gridscan", "key": "<the workspace's own Gridscan key>"}],
+ "apis": [{"id": "forecast", "name": "Forecast", "description": "Weather forecasts for any place",
+           "base_url": "https://api.open-meteo.com",
+           "openapi": {"url": "https://example.com/forecast-openapi.json"},
+           "auth": {"header": "Authorization", "prefix": "Bearer ", "key": "…"},
+           "operations": ["getForecast"], "auth_check": "getForecast"}]}
+→ {"version": "3f9a…", "loaded": {"bridgebot_kb": 9, "gridscan": 120, "forecast": 1}, "unavailable": {}}
+```
+
+- **Ready-made APIs** are the config file's. `key` replaces the server's key for that API, for this
+  workspace only (APIs with an `access` policy, or no auth header, take no key).
+- **Own APIs:** at most 10 per workspace and 100 operations each. `openapi` is a URL or the document
+  itself (JSON or YAML, up to 2 MB). Without `operations`, every GET operation. An API that can't
+  load is listed under `unavailable` with the reason; a malformed set is `422 {api, field, message}`
+  and changes nothing.
+- **Chat:** send `workspace_apis_version` with `X-Workspace-Id`. MARS then uses that workspace's set
+  only. If it doesn't hold that version (it restarted, or the set changed) it answers
+  `409 {"detail": "workspace_apis_outdated", "have": …}` without calling the model: send the set
+  and retry. MARS keeps sets in memory only.
+- **Safety for own APIs:** https only; redirects aren't followed; a host resolving to a private,
+  loopback, link-local (169.254.169.254), multicast or reserved address is refused, and the
+  connection goes to the address that was checked. `MARS_ALLOWED_PRIVATE_HOSTS` lists internal host
+  names the operator allows. GET only, responses cut at 2 MB, 20 s timeout, 30 calls a minute per API.
+  Keys are sent only in their header and never logged or returned. Own APIs' tools can't be called
+  through `/api/tools/{tool}/call`.
+
+### The caller's Anthropic key only
+
+With `MARS_REQUIRE_CALLER_KEY=true`, MARS never uses an Anthropic key of its own: every chat must send
+`api_key`, or it gets `400 {"detail": "This server needs the caller's Anthropic key (api_key)"}`.
+BridgeBot runs MARS this way, so each workspace's usage is paid with BridgeBot's key for it.
 
 ### Before exposing it
 

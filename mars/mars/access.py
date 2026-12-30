@@ -10,7 +10,8 @@ classes and workspaces it is allowed:
       "data_classes": ["public_web", "org_faq", "internal_tech_note", "uploaded_document",
                        "customer_ticket_solution"], "workspaces": ["<instance id>"]}]
 
-A caller may only use the APIs listed in its "apis" (default: every configured API), for routing, tools
+A caller with "manage_workspace_apis": true may send each of its workspaces' own set of APIs (spec 002,
+workspace_apis.py). A caller may only use the APIs listed in its "apis" (default: every configured API), for routing, tools
 and direct calls. Every request to an API with the ``workspace_knowledge`` policy (config: ``access:
 workspace_knowledge``; the knowledge base) made for a caller is then limited, before it is sent, to:
   - that API's key for the caller's tier (``auth.key_by_tier``): "public" (kb.read) when the caller may
@@ -49,6 +50,7 @@ class Caller:
     data_classes: frozenset
     workspaces: frozenset            # "*" = any workspace the Knowledge Base keys cover
     apis: frozenset = frozenset()    # the configured APIs it may use (set by load_callers)
+    manage_workspace_apis: bool = False  # may send workspace API sets (spec 002) for its workspaces
 
     def allows_workspace(self, workspace: str) -> bool:
         return bool(workspace) and ("*" in self.workspaces or workspace in self.workspaces)
@@ -61,7 +63,8 @@ class Caller:
         """What the caller may do, without any secret."""
         return {"caller_id": self.caller_id, "knowledge_tier": self.tier,
                 "knowledge_classes": sorted(self.data_classes),
-                "workspaces": sorted(self.workspaces), "apis": sorted(self.apis)}
+                "workspaces": sorted(self.workspaces), "apis": sorted(self.apis),
+                "manage_workspace_apis": self.manage_workspace_apis}
 
 
 @dataclass(frozen=True)
@@ -133,7 +136,10 @@ def load_callers(path: str = "") -> dict[str, Caller]:
                              f"not configured: {', '.join(sorted(apis - _known_apis))}")
         if r.get("disabled"):
             continue
-        loaded[cid] = Caller(cid, sha, classes, workspaces, apis)
+        manage = r.get("manage_workspace_apis", False)
+        if not isinstance(manage, bool):
+            raise ValueError(f"callers file: {cid}: manage_workspace_apis must be true or false")
+        loaded[cid] = Caller(cid, sha, classes, workspaces, apis, manage)
     if not loaded:
         raise ValueError("callers file: every caller is disabled")
     _callers = loaded
@@ -161,6 +167,13 @@ def access_for(caller: Caller, workspace: str, apis: Optional[list] = None) -> A
         allowed = allowed - _workspace_apis
     key_classes = PUBLIC_CLASSES if caller.tier == "public" else ALL_CLASSES
     return Access(caller.caller_id, ws, caller.data_classes, caller.tier, allowed, key_classes)
+
+
+def with_workspace_set(acc: Access, ready_made, own) -> Access:
+    """The limits for a request that uses its workspace's set: the set's ready-made APIs the caller may use,
+    plus the workspace's own APIs. Nothing outside the set."""
+    from dataclasses import replace
+    return replace(acc, apis=(acc.apis & frozenset(ready_made)) | frozenset(own))
 
 
 def session_key(caller_id: str, workspace: str, session_id: str) -> str:

@@ -150,6 +150,14 @@ Without `MARS_CONFIG`, MARS loads `config/cardano.yaml` with the old environment
 (`GRIDSCAN_API_KEY`, `CARDANO_KB_BASE_URL`, `CARDANO_KB_API_KEY`, `AGENT_API_ROUTING_MODE`, ...) and logs
 that this is deprecated. `MarsAgent(gridscan_api_key=...)` works the same way.
 
+## Workspace API sets
+
+A caller such as BridgeBot can give each of its workspaces its own set: some of the config's APIs
+(optionally with the workspace's own key) plus APIs the workspace added, each from its OpenAPI
+description. A request for a workspace that names its set's version uses that set only. Sets live in
+memory; MARS answers `409` when it doesn't hold the version, and the caller sends it again. See
+[Workspace API sets](https://github.com/ntfreem/mars/blob/main/docs/mars/API_INTEGRATION.md#workspace-api-sets).
+
 ## Documentation
 
 - [Build and run](https://github.com/ntfreem/mars/blob/main/docs/mars/BUILD_AND_RUN.md):
@@ -168,6 +176,7 @@ mars/
 ├── spec_loader.py   # OpenAPI description → tool definitions
 ├── api_client.py    # HTTP client per API: auth, rate limit, circuit breaker, call log
 ├── access.py        # per-caller limits (callers file) and the workspace_knowledge policy
+├── workspace_apis.py  # each workspace's own set of APIs, and the safety rules for them
 ├── context.py       # per-session history and memory
 ├── plugins/         # domain plug-ins: cardano/
 ├── cli.py           # terminal chat (mars-cli)

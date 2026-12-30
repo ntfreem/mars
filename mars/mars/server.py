@@ -21,6 +21,9 @@ Security settings (environment variables):
                         for in X-Workspace-Id; sessions, logs and knowledge are limited to that caller.
     MARS_CONFIG         The config file listing the agent's APIs (e.g. config/cardano.yaml). Each
                         knowledge API's keys for public-tier and full-tier callers are its auth.key_by_tier.
+    MARS_REQUIRE_CALLER_KEY  true: never use this server's own Anthropic key; every chat must send the
+                        caller's (api_key), else 400 (spec 002).
+    MARS_ALLOWED_PRIVATE_HOSTS  Host names workspace APIs may reach on private addresses (comma-separated).
 """
 import hmac
 import os
@@ -35,8 +38,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from mars import MarsAgent, AgentConfig, access
-from mars.agent import collect_evidence, evidence_record
+from mars import MarsAgent, AgentConfig, access, workspace_apis
+from mars.agent import CALLER_KEY_REQUIRED, CallerKeyRequired, collect_evidence, evidence_record
 from mars.config_file import load_config
 
 logging.basicConfig(level=logging.INFO)
@@ -90,12 +93,18 @@ if CORS_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=CORS_ORIGINS,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["Content-Type", "X-API-Key"],
     )
 
 # Global agent instance — initialized on startup
 _agent: MarsAgent | None = None
+# Each workspace's set of APIs (spec 002), in memory
+_workspaces = workspace_apis.WorkspaceStore()
+
+
+def _env_true(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 @app.on_event("startup")
@@ -107,13 +116,17 @@ async def startup():
         model=os.environ.get("AGENT_MODEL", "claude-sonnet-5-5"),
         gridscan_base_url=os.environ.get("GRIDSCAN_BASE_URL", "https://ada.api.gridscan.io"),
         routing_mode=os.environ.get("AGENT_API_ROUTING_MODE", "auto"),
+        require_caller_key=_env_true("MARS_REQUIRE_CALLER_KEY"),
     )
     config_file = os.environ.get("MARS_CONFIG", "")
     if config_file:
         # The file's APIs and agent settings; the Anthropic key and the settings above stay as defaults.
         config = load_config(config_file, base=config)
+        config.require_caller_key = _env_true("MARS_REQUIRE_CALLER_KEY")
         logger.info(f"Config file: {config_file} ({len(config.api_registrations)} APIs)")
     _agent = MarsAgent(config=config)
+    if config.require_caller_key:
+        logger.info("MARS_REQUIRE_CALLER_KEY: only callers' Anthropic keys are used; a chat without one gets 400")
     access.configure([r.api_id for r in _agent.config.api_registrations],
                      _agent.registry.apis_with_access(access.WORKSPACE_KNOWLEDGE))
     if config_file and os.environ.get("AGENT_API_ROUTING_MODE", "auto") != "auto":
@@ -160,6 +173,7 @@ def _knowledge_tool(operation: str):
 async def shutdown():
     if _agent:
         await _agent.close()
+    await _workspaces.close()
 
 
 # --- API Models ---
@@ -172,6 +186,9 @@ class ChatRequest(BaseModel):
     # The caller's Anthropic key for this request (BridgeBot's API Integrations key); else
     # ANTHROPIC_API_KEY. Used for this request only, never stored or logged.
     api_key: str | None = Field(default=None, repr=False)
+    # The version of the workspace's set of APIs the caller holds (spec 002). With it, only that set is
+    # used; when MARS doesn't have that version it answers 409 and the caller sends the set again.
+    workspace_apis_version: str | None = Field(default=None, max_length=workspace_apis.MAX_VERSION)
 
 class ChatResponse(BaseModel):
     reply: str
@@ -212,22 +229,123 @@ async def chat(req: ChatRequest, request: Request):
 
     session_id = req.session_id or str(uuid.uuid4())
     caller = _caller(request)
+    if _agent.config.require_caller_key and not (req.api_key or "").strip():
+        raise HTTPException(400, CALLER_KEY_REQUIRED)
+
+    ws_set = None
+    if req.workspace_apis_version is not None:
+        workspace = _workspace(request)
+        if caller is None or not workspace:
+            raise HTTPException(400, "workspace_apis_version needs a caller key and X-Workspace-Id")
+        ws_set = _workspaces.get(workspace)
+        if ws_set is None or ws_set.version != req.workspace_apis_version:
+            return JSONResponse({"detail": "workspace_apis_outdated", "have": ws_set.version if ws_set else None},
+                                status_code=409)
 
     from mars.agent import request_api_key
     token = request_api_key.set((req.api_key or "").strip())
-    acc_token = access.current.set(access.access_for(caller, _workspace(request), req.apis)) if caller else None
+    acc = access.access_for(caller, _workspace(request), req.apis) if caller else None
+    if acc is not None and ws_set is not None:
+        own = [a for a in ws_set.own_ids() if not req.apis or a in req.apis]
+        acc = access.with_workspace_set(acc, ws_set.ready_made, own)
+    acc_token = access.current.set(acc) if acc is not None else None
+    ws_token = workspace_apis.current.set(ws_set)
     try:
         result = await _agent.chat(_session(request, session_id), req.message)
         result["session_id"] = session_id
         result["workspace"] = _workspace(request) or None
         return ChatResponse(**result)
+    except CallerKeyRequired:
+        raise HTTPException(400, CALLER_KEY_REQUIRED)
     except Exception as e:
         logger.error(f"Chat error: {e}", exc_info=True)
         raise HTTPException(500, str(e))
     finally:
+        workspace_apis.current.reset(ws_token)
         if acc_token is not None:
             access.current.reset(acc_token)
         request_api_key.reset(token)
+
+
+# --- Workspace API sets (spec 002) ---
+
+def _manager(request: Request, workspace: str = ""):
+    """The caller, if it may manage workspace API sets (for this workspace)."""
+    caller = _caller(request)
+    if caller is None:
+        raise HTTPException(403, "Workspace APIs need a callers file (AGENT_CALLERS_FILE) and a caller key")
+    if not caller.manage_workspace_apis:
+        raise HTTPException(403, "This key may not manage workspace APIs")
+    if workspace and not caller.allows_workspace(workspace):
+        raise HTTPException(403, "This key is not authorised for that workspace")
+    return caller
+
+
+@app.put("/api/workspaces/{workspace}/apis")
+async def put_workspace_apis(workspace: str, request: Request):
+    """Replace a workspace's whole set: {version, ready_made: [{id, key?}], apis: [...]}. A bad set is 422
+    and changes nothing; an API that can't load is kept and listed under "unavailable" with the reason."""
+    if not _agent:
+        raise HTTPException(500, "Agent not initialized")
+    _manager(request, workspace)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(422, {"api": None, "field": "body", "message": "expected JSON"})
+    if not _agent._initialized:
+        await _agent.initialize()
+    try:
+        ws = await _workspaces.put(workspace, body, _agent.registry, _agent.config.max_call_log_entries)
+    except workspace_apis.SetError as e:
+        raise HTTPException(422, e.detail())
+    return workspace_apis.summary(ws, _agent.registry)
+
+
+@app.get("/api/workspaces/{workspace}/apis")
+async def get_workspace_apis(workspace: str, request: Request):
+    """The set MARS holds for a workspace (never a key), or 404."""
+    _manager(request, workspace)
+    ws = _workspaces.get(workspace)
+    if ws is None:
+        raise HTTPException(404, "No set for this workspace")
+    return {"version": ws.version, "ready_made": list(ws.ready_made),
+            "apis": {a: o.describe() for a, o in ws.own.items()}}
+
+
+@app.delete("/api/workspaces/{workspace}/apis")
+async def delete_workspace_apis(workspace: str, request: Request):
+    _manager(request, workspace)
+    return {"deleted": await _workspaces.delete(workspace)}
+
+
+class PreviewRequest(BaseModel):
+    base_url: str = Field(..., max_length=2000)
+    openapi: dict
+
+
+@app.post("/api/openapi/preview")
+async def openapi_preview(req: PreviewRequest, request: Request):
+    """The operations in an OpenAPI description, and which a workspace API may use (GET only). Fetched
+    with the workspace API rules; nothing is stored."""
+    _manager(request)
+    try:
+        workspace_apis.check_url_shape(req.base_url)
+    except workspace_apis.UnsafeURL as e:
+        raise HTTPException(422, {"api": None, "field": "base_url", "message": str(e)})
+    openapi = req.openapi
+    if bool(openapi.get("url")) == bool(openapi.get("document")):
+        raise HTTPException(422, {"api": None, "field": "openapi", "message": "give either {url} or {document}"})
+    http = workspace_apis.SafeHttp()
+    try:
+        doc = await workspace_apis.load_document(openapi, http)
+    except (ValueError, workspace_apis.UnsafeURL) as e:
+        raise HTTPException(422, {"api": None, "field": "openapi", "message": str(e)})
+    finally:
+        await http.close()
+    ops = workspace_apis.list_operations(doc)
+    info = doc.get("info") if isinstance(doc.get("info"), dict) else {}
+    return {"title": str(info.get("title") or "")[:200], "description": str(info.get("description") or "")[:2000],
+            "operations": ops, "usable": sum(1 for o in ops if o["usable"])}
 
 
 @app.get("/api/tools")
@@ -328,6 +446,10 @@ async def status(request: Request, deep: bool = False):
     out["unavailable"] = _agent.registry.unavailable
     if _agent.config.agent_name:
         out["agent"] = _agent.config.agent_name
+    ws = _workspaces.get(_workspace(request)) if _caller(request) and _workspace(request) else None
+    if ws is not None:
+        out["workspace"] = {"id": ws.workspace, "version": ws.version, "ready_made": list(ws.ready_made),
+                            "apis": {a: o.describe() for a, o in ws.own.items()}}
     if deep:
         caller = _caller(request)
         acc = access.access_for(caller, _workspace(request)) if caller else None
