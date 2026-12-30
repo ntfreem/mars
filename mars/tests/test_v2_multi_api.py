@@ -14,11 +14,10 @@ import pytest
 # Ensure the package is importable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from mars.config import (
-    AgentConfig,
-    APIRegistration,
+from mars.config import AgentConfig, APIRegistration
+from tests.cardano_setup import (
     default_gridscan_registration,
-    default_cardano_kb_registration,
+    default_bridgebot_kb_registration,
     KB_INTERNAL_OPERATIONS,
     KB_EXCLUDED_OPERATIONS,
     GRIDSCAN_PRIORITY_OPERATIONS,
@@ -35,7 +34,7 @@ from mars.context import SessionMemory
 
 
 SPECS_DIR = os.path.join(os.path.dirname(__file__), "..", "specs")
-KB_SPEC_PATH = os.path.join(SPECS_DIR, "cardano-kb-openapi.json")
+KB_SPEC_PATH = os.path.join(SPECS_DIR, "bridgebot-kb-openapi.json")
 
 
 # ---- Spec Loader Tests ----
@@ -73,11 +72,11 @@ class TestSpecLoader:
     def test_namespaced_tool_names(self):
         spec = load_openapi_spec_file(KB_SPEC_PATH)
         resolved = resolve_refs(spec)
-        tools = build_tool_definitions(resolved, namespace="cardano_kb", api_id="cardano_kb")
+        tools = build_tool_definitions(resolved, namespace="bridgebot_kb", api_id="bridgebot_kb")
         # All tools should be prefixed
         for t in tools:
-            assert t["name"].startswith("cardano_kb_"), f"Tool {t['name']} missing namespace"
-            assert t["_api_id"] == "cardano_kb"
+            assert t["name"].startswith("bridgebot_kb_"), f"Tool {t['name']} missing namespace"
+            assert t["_api_id"] == "bridgebot_kb"
 
     def test_no_namespace_backward_compat(self):
         """Without namespace, tool names are not prefixed (V1 compat)."""
@@ -85,7 +84,7 @@ class TestSpecLoader:
         resolved = resolve_refs(spec)
         tools = build_tool_definitions(resolved, api_id="")
         for t in tools:
-            assert not t["name"].startswith("cardano_kb_")
+            assert not t["name"].startswith("bridgebot_kb_")
 
     def test_approved_operations_filter(self):
         spec = load_openapi_spec_file(KB_SPEC_PATH)
@@ -94,7 +93,7 @@ class TestSpecLoader:
             resolved,
             approved_operations=["searchHybrid", "getCip"],
             namespace="kb",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         op_ids = {t["_operation_id"] for t in tools}
         assert op_ids == {"searchHybrid", "getCip"}
@@ -106,7 +105,7 @@ class TestSpecLoader:
             resolved,
             excluded_operations=["exportEntries", "metrics", "health"],
             namespace="kb",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         op_ids = {t["_operation_id"] for t in tools}
         assert "exportEntries" not in op_ids
@@ -159,7 +158,7 @@ class TestAPIRegistry:
         gs = default_gridscan_registration()
         gs.api_key = "test-gs-key"
 
-        kb = default_cardano_kb_registration()
+        kb = default_bridgebot_kb_registration()
         kb.api_key = "test-kb-key"
         kb.base_url = "http://localhost:9999"
 
@@ -173,9 +172,9 @@ class TestAPIRegistry:
         registry = APIRegistry(dual_api_config)
         summary = await registry.initialize()
         assert "gridscan" in summary
-        assert "cardano_kb" in summary
+        assert "bridgebot_kb" in summary
         assert summary["gridscan"]["tools_loaded"] > 80
-        assert summary["cardano_kb"]["tools_loaded"] > 20
+        assert summary["bridgebot_kb"]["tools_loaded"] > 20
         await registry.close()
 
     @pytest.mark.asyncio
@@ -192,10 +191,10 @@ class TestAPIRegistry:
         await registry.initialize()
 
         # KB tool
-        resolved = registry.resolve_tool("cardano_kb_searchHybrid")
+        resolved = registry.resolve_tool("bridgebot_kb_searchHybrid")
         assert resolved is not None
         client, tool_def = resolved
-        assert client.api_id == "cardano_kb"
+        assert client.api_id == "bridgebot_kb"
         assert client.auth_header_name == "X-API-Key"
 
         # Gridscan tool
@@ -216,7 +215,7 @@ class TestAPIRegistry:
         await registry.initialize()
 
         gs_client = registry.get_client("gridscan")
-        kb_client = registry.get_client("cardano_kb")
+        kb_client = registry.get_client("bridgebot_kb")
         assert gs_client.api_key == "test-gs-key"
         assert kb_client.api_key == "test-kb-key"
         assert gs_client.base_url != kb_client.base_url
@@ -226,14 +225,14 @@ class TestAPIRegistry:
     async def test_disabled_api_not_loaded(self):
         gs = default_gridscan_registration()
         gs.api_key = "test-key"
-        kb = default_cardano_kb_registration()
+        kb = default_bridgebot_kb_registration()
         kb.enabled = False
 
         config = AgentConfig(api_registrations=[gs, kb])
         registry = APIRegistry(config)
         summary = await registry.initialize()
         assert "gridscan" in summary
-        assert "cardano_kb" not in summary
+        assert "bridgebot_kb" not in summary
         await registry.close()
 
     @pytest.mark.asyncio
@@ -241,7 +240,7 @@ class TestAPIRegistry:
         """Admin and monitoring operations should not be model-callable tools."""
         registry = APIRegistry(dual_api_config)
         await registry.initialize()
-        kb_tools = registry.get_tools("cardano_kb")
+        kb_tools = registry.get_tools("bridgebot_kb")
         kb_op_ids = {t["_operation_id"] for t in kb_tools}
         for op in KB_INTERNAL_OPERATIONS:
             assert op not in kb_op_ids, f"Internal operation '{op}' exposed as tool"
@@ -254,8 +253,8 @@ class TestAPIRegistry:
         """KB spec should load from local file even if remote URL is not set."""
         registry = APIRegistry(dual_api_config)
         summary = await registry.initialize()
-        assert summary["cardano_kb"]["spec_source"] == "local"
-        assert summary["cardano_kb"]["tools_loaded"] > 0
+        assert summary["bridgebot_kb"]["spec_source"] == "local"
+        assert summary["bridgebot_kb"]["tools_loaded"] > 0
         await registry.close()
 
 
@@ -276,7 +275,7 @@ class TestRouting:
         agent._v2_mode = True
         agent._registry._apis = {
             "gridscan": APIEntry(default_gridscan_registration()),
-            "cardano_kb": APIEntry(default_cardano_kb_registration()),
+            "bridgebot_kb": APIEntry(default_bridgebot_kb_registration()),
         }
         # Routing only considers APIs that loaded tools.
         for entry in agent._registry._apis.values():
@@ -298,19 +297,19 @@ class TestRouting:
     @pytest.mark.asyncio
     async def test_technical_question_routes_to_kb(self, agent):
         """Deterministic: CIP references, 'what is a', 'how does X work' → KB."""
-        assert await agent._route_request("What is a DRep?", "s1") == {"cardano_kb"}
-        assert await agent._route_request("Explain CIP-1694", "s1") == {"cardano_kb"}
-        assert await agent._route_request("How does staking work?", "s1") == {"cardano_kb"}
+        assert await agent._route_request("What is a DRep?", "s1") == {"bridgebot_kb"}
+        assert await agent._route_request("Explain CIP-1694", "s1") == {"bridgebot_kb"}
+        assert await agent._route_request("How does staking work?", "s1") == {"bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_combined_question_routes_to_both(self, agent):
         result = await agent._route_request("Explain this transaction and show me the data", "s1")
-        assert result == {"gridscan", "cardano_kb"}
+        assert result == {"gridscan", "bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_show_and_explain_routes_to_both(self, agent):
         result = await agent._route_request("Show me staking rewards and explain how they are calculated", "s1")
-        assert result == {"gridscan", "cardano_kb"}
+        assert result == {"gridscan", "bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_forced_gridscan_mode(self, agent):
@@ -319,20 +318,20 @@ class TestRouting:
 
     @pytest.mark.asyncio
     async def test_forced_kb_mode(self, agent):
-        agent.config.routing_mode = "cardano_kb_only"
-        assert await agent._route_request("Show me the latest block", "s1") == {"cardano_kb"}
+        agent.config.routing_mode = "bridgebot_kb_only"
+        assert await agent._route_request("Show me the latest block", "s1") == {"bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_forced_both_mode(self, agent):
         agent.config.routing_mode = "both"
-        assert await agent._route_request("Hello", "s1") == {"gridscan", "cardano_kb"}
+        assert await agent._route_request("Hello", "s1") == {"gridscan", "bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_ambiguous_uses_llm_classification(self, agent):
         """When no deterministic pattern matches, the LLM classifier is called."""
         with patch.object(agent, '_classify_with_llm', new_callable=AsyncMock, return_value="both") as mock_cls:
             result = await agent._route_request("Tell me about Cardano", "s1")
-            assert result == {"gridscan", "cardano_kb"}
+            assert result == {"gridscan", "bridgebot_kb"}
             mock_cls.assert_called_once()
 
     @pytest.mark.asyncio
@@ -344,18 +343,18 @@ class TestRouting:
 
     @pytest.mark.asyncio
     async def test_llm_classification_kb(self, agent):
-        with patch.object(agent, '_classify_with_llm', new_callable=AsyncMock, return_value="cardano_kb"):
+        with patch.object(agent, '_classify_with_llm', new_callable=AsyncMock, return_value="bridgebot_kb"):
             result = await agent._route_request("Explain the Ouroboros protocol", "s1")
-            assert "cardano_kb" in result
+            assert "bridgebot_kb" in result
 
     @pytest.mark.asyncio
     async def test_follow_up_uses_session_context(self, agent):
         """Follow-up messages should route to the last consulted API."""
         agent._context.add_user_message("s1", "dummy")
         memory = agent._context.get_memory("s1")
-        memory.last_api_consulted = "cardano_kb"
+        memory.last_api_consulted = "bridgebot_kb"
         result = await agent._route_request("Tell me more about that", "s1")
-        assert result == {"cardano_kb"}
+        assert result == {"bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_follow_up_to_both(self, agent):
@@ -363,13 +362,13 @@ class TestRouting:
         memory = agent._context.get_memory("s1")
         memory.last_api_consulted = "both"
         result = await agent._route_request("What about the other thing?", "s1")
-        assert result == {"gridscan", "cardano_kb"}
+        assert result == {"gridscan", "bridgebot_kb"}
 
     @pytest.mark.asyncio
     async def test_governance_explanation_routes_to_kb(self, agent):
         """'How does X work' is a deterministic KB pattern."""
         result = await agent._route_request("How does governance work?", "s1")
-        assert "cardano_kb" in result
+        assert "bridgebot_kb" in result
 
 
 class TestFollowUp:
@@ -387,11 +386,11 @@ class TestNeedsOtherAPI:
         agent = MarsAgent(config=AgentConfig(gridscan_api_key="test"))
         assert agent._needs_other_api(
             "I don't have access to documentation about how staking rewards are calculated.",
-            {"cardano_kb"},
+            {"bridgebot_kb"},
         )
         assert not agent._needs_other_api(
             "Here are your staking rewards for the past 5 epochs.",
-            {"cardano_kb"},
+            {"bridgebot_kb"},
         )
 
     def test_detects_gridscan_need(self):
@@ -429,7 +428,7 @@ class TestKBOperationCoverage:
                 if method in ("get", "post", "put", "patch", "delete"):
                     all_ops.add(op.get("operationId"))
 
-        kb_reg = default_cardano_kb_registration()
+        kb_reg = default_bridgebot_kb_registration()
         approved = set(kb_reg.approved_operations or [])
         excluded = set(kb_reg.excluded_operations or [])
 
@@ -446,7 +445,7 @@ class TestKBOperationCoverage:
 
     def test_search_operations_are_approved(self):
         """All search operations should be in the approved list."""
-        kb_reg = default_cardano_kb_registration()
+        kb_reg = default_bridgebot_kb_registration()
         approved = set(kb_reg.approved_operations or [])
         expected_search = {"search", "searchHybrid", "searchBm25", "searchSemantic",
                           "searchExact", "searchPhrase", "searchCode", "searchBatch"}
@@ -455,7 +454,7 @@ class TestKBOperationCoverage:
 
     def test_browsing_operations_are_approved(self):
         """All 4 structured browsing operations should be approved."""
-        kb_reg = default_cardano_kb_registration()
+        kb_reg = default_bridgebot_kb_registration()
         approved = set(kb_reg.approved_operations or [])
         for op in ["listEntries", "listChunks", "listFaqs", "listTechnicalNotes"]:
             assert op in approved, f"Browsing operation '{op}' not approved"
@@ -476,7 +475,7 @@ class TestKBOperationCoverage:
 
     def test_no_internal_or_excluded_in_approved(self):
         """Internal and excluded operations must not appear in the approved list."""
-        kb_reg = default_cardano_kb_registration()
+        kb_reg = default_bridgebot_kb_registration()
         approved = set(kb_reg.approved_operations or [])
         for op in KB_INTERNAL_OPERATIONS:
             assert op not in approved, f"Internal operation '{op}' also in approved list"
@@ -490,13 +489,13 @@ class TestNewBrowsingOperations:
     def _load_tools(self):
         spec = load_openapi_spec_file(KB_SPEC_PATH)
         resolved = resolve_refs(spec)
-        kb_reg = default_cardano_kb_registration()
+        kb_reg = default_bridgebot_kb_registration()
         return build_tool_definitions(
             resolved,
             excluded_operations=kb_reg.excluded_operations,
             approved_operations=kb_reg.approved_operations,
-            namespace="cardano_kb",
-            api_id="cardano_kb",
+            namespace="bridgebot_kb",
+            api_id="bridgebot_kb",
         )
 
     def _get_tool(self, op_id: str):
@@ -588,8 +587,8 @@ class TestConfig:
         assert gs.auth_header_name == "x-project-id"
         assert gs.enabled is True
 
-        kb = default_cardano_kb_registration()
-        assert kb.api_id == "cardano_kb"
+        kb = default_bridgebot_kb_registration()
+        assert kb.api_id == "bridgebot_kb"
         assert kb.auth_header_name == "X-API-Key"
         assert kb.enabled is True
         assert "searchByVector" in kb.excluded_operations
@@ -609,10 +608,10 @@ class TestAPIClientAuth:
         client = ApiClient(
             api_key="ckb_key_secret",
             auth_header_name="X-API-Key",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         assert client.auth_header_name == "X-API-Key"
-        assert client.api_id == "cardano_kb"
+        assert client.api_id == "bridgebot_kb"
 
     def test_bearer_prefix(self):
         from mars.api_client import ApiClient
@@ -620,7 +619,7 @@ class TestAPIClientAuth:
             api_key="my-token",
             auth_header_name="Authorization",
             auth_header_value_prefix="Bearer ",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         assert client.auth_header_value_prefix == "Bearer "
 
@@ -671,19 +670,19 @@ class TestKBSessionMemory:
     def test_last_api_consulted(self):
         mem = SessionMemory()
         assert mem.last_api_consulted == ""
-        mem.last_api_consulted = "cardano_kb"
-        assert mem.last_api_consulted == "cardano_kb"
+        mem.last_api_consulted = "bridgebot_kb"
+        assert mem.last_api_consulted == "bridgebot_kb"
 
     def test_context_summary_includes_kb(self):
         mem = SessionMemory()
         mem.add_kb_entry_id("e_01HQRST")
         mem.add_kb_concept("Ouroboros")
-        mem.last_api_consulted = "cardano_kb"
+        mem.last_api_consulted = "bridgebot_kb"
         summary = mem.get_context_summary()
         assert "KB entry" in summary
         assert "e_01HQRST" in summary
         assert "Ouroboros" in summary
-        assert "cardano_kb" in summary
+        assert "bridgebot_kb" in summary
 
     def test_remember_kb_references_from_search(self):
         """Agent extracts KB references from search result payloads."""
@@ -704,7 +703,7 @@ class TestKBSessionMemory:
                 },
             ],
         }
-        MarsAgent._remember_kb_references(mem, "cardano_kb_searchHybrid", payload)
+        MarsAgent._remember_kb_references(mem, "bridgebot_kb_searchHybrid", payload)
         assert "e_01HQRST" in mem.kb_entry_ids
         assert "e_01HQRSU" in mem.kb_entry_ids
         assert "c_01HQRST_01" in mem.kb_chunk_ids
@@ -714,8 +713,8 @@ class TestKBSessionMemory:
 
     def test_session_isolation(self):
         """KB memory should be isolated between sessions."""
-        from mars.context import ConversationContext
-        ctx = ConversationContext()
+        from tests.cardano_setup import cardano_context
+        ctx = cardano_context()
         ctx.add_user_message("s1", "test")
         ctx.add_user_message("s2", "test")
         mem1 = ctx.get_memory("s1")
@@ -733,7 +732,7 @@ class TestToolHierarchy:
     def dual_api_config(self):
         gs = default_gridscan_registration()
         gs.api_key = os.environ.get("GRIDSCAN_API_KEY", "test")
-        kb = default_cardano_kb_registration()
+        kb = default_bridgebot_kb_registration()
         kb.api_key = ""
         kb.base_url = ""
         return AgentConfig(
@@ -748,8 +747,8 @@ class TestToolHierarchy:
         agent = MarsAgent.__new__(MarsAgent)
         agent._v2_mode = True
         agent._registry = registry
-        full, _ = agent._get_tools_for_apis({"gridscan", "cardano_kb"}, priority_only=False)
-        prio, _ = agent._get_tools_for_apis({"gridscan", "cardano_kb"}, priority_only=True)
+        full, _ = agent._get_tools_for_apis({"gridscan", "bridgebot_kb"}, priority_only=False)
+        prio, _ = agent._get_tools_for_apis({"gridscan", "bridgebot_kb"}, priority_only=True)
         assert len(prio) < len(full)
         assert len(full) == 121
         await registry.close()
@@ -761,7 +760,7 @@ class TestToolHierarchy:
         agent = MarsAgent.__new__(MarsAgent)
         agent._v2_mode = True
         agent._registry = registry
-        prio, _ = agent._get_tools_for_apis({"gridscan", "cardano_kb"}, priority_only=True)
+        prio, _ = agent._get_tools_for_apis({"gridscan", "bridgebot_kb"}, priority_only=True)
         op_ids = {t["_operation_id"] for t in prio}
         # Must include core search and lookup tools
         assert "searchHybrid" in op_ids
@@ -780,7 +779,7 @@ class TestToolHierarchy:
         agent._registry = registry
         # Even with priority_only=False (the default for single-API), all tools are present
         gs_tools, _ = agent._get_tools_for_apis({"gridscan"}, priority_only=False)
-        kb_tools, _ = agent._get_tools_for_apis({"cardano_kb"}, priority_only=False)
+        kb_tools, _ = agent._get_tools_for_apis({"bridgebot_kb"}, priority_only=False)
         assert len(gs_tools) == 89
         assert len(kb_tools) == 32
         await registry.close()
@@ -793,14 +792,14 @@ class TestToolHierarchy:
 
     def test_kb_priority_ops_all_valid(self):
         """Every KB priority operation must be in the approved list."""
-        kb_reg = default_cardano_kb_registration()
+        kb_reg = default_bridgebot_kb_registration()
         approved = set(kb_reg.approved_operations or [])
         for op in KB_PRIORITY_OPERATIONS:
             assert op in approved, f"KB priority op '{op}' not in approved list"
 
     def test_kb_priority_ops_subset(self):
         """Priority set should be a proper subset of full approved list."""
-        kb_reg = default_cardano_kb_registration()
+        kb_reg = default_bridgebot_kb_registration()
         approved = set(kb_reg.approved_operations or [])
         assert KB_PRIORITY_OPERATIONS < approved  # strict subset
 

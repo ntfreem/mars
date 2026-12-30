@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mars import agent as agent_mod  # noqa: E402
 from mars.agent import MarsAgent  # noqa: E402
-from mars.context import ConversationContext  # noqa: E402
+from tests.cardano_setup import cardano_context  # noqa: E402
 
 ADDR = "addr1qxnfu7yefr2lfdcy5gaxfptvlvzhd5wjxf9t7ezhnrldte6c0pmud52qw72qev3v288350ydkz2yjjar9sej03uzvfss5td45t"
 STAKE = "stake1u9v8sa7x69q809qvkgk9rnc68jxmp9zffw3jcve8c7pxycgdecshn"
@@ -62,7 +62,7 @@ def _text(t):
 
 
 def test_tx_hashes_are_remembered():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.add_user_message("s", f"look up {TX}")
     m = ctx.get_memory("s")
     assert m.tx_hashes == [TX] and (m.last_entity_type, m.last_entity_value) == ("tx_hash", TX)
@@ -85,7 +85,7 @@ def test_that_transaction_is_the_one_looked_up_not_the_last_thing_the_reply_ment
 
 
 def test_a_message_naming_an_identifier_still_sets_the_last_entity():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.add_assistant_message("s", f"see `{OTHER_TX}`")
     ctx.add_user_message("s", f"what about {STAKE}?")
     m = ctx.get_memory("s")
@@ -103,10 +103,10 @@ def test_shortened_identifiers_in_the_reply_are_written_in_full(monkeypatch):
 
 
 def test_ambiguous_shortened_form_is_left_alone():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     a, b = "aaaa" + "0" * 57 + "abc", "aaaa" + "1" * 57 + "abc"
     ctx.remember_api_result("s", "t", {}, [a, b])
-    assert ctx.expand_shortened("s", "tx aaaa...abc") == "tx aaaa...abc"
+    assert ctx.expand_references("s", "tx aaaa...abc") == "tx aaaa...abc"
 
 
 def test_raw_json_is_not_rewritten(monkeypatch):

@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mars import MarsAgent  # noqa: E402
 from mars.api_client import ApiClient  # noqa: E402
-from mars.context import ConversationContext  # noqa: E402
+from tests.cardano_setup import cardano_context  # noqa: E402
 from mars.server import ANALYTICS_HTML  # noqa: E402
 
 BLOCK = "9cda6f071820b53cbea5739fdbe19766b06178da96fb6f20dd3c2c789b558065"
@@ -67,7 +67,7 @@ def test_analytics_count_the_tools_actually_loaded():
 
 
 def test_block_hash_argument_is_remembered_as_a_block():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.remember_api_result("s", "block_by_id_api_blocks_hash_or_number", {"hash_or_number": BLOCK}, {"hash": BLOCK})
     mem = ctx.get_memory("s")
     assert mem.block_hashes == [BLOCK] and mem.tx_hashes == []
@@ -75,7 +75,7 @@ def test_block_hash_argument_is_remembered_as_a_block():
 
 
 def test_tx_hash_argument_is_remembered_as_a_tx():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.remember_api_result("s", "tx_info_api_txs_hash", {"hash": TX}, {"hash": TX, "block": BLOCK})
     mem = ctx.get_memory("s")
     assert mem.tx_hashes == [TX] and mem.block_hashes == []
@@ -88,7 +88,7 @@ def test_tx_hash_argument_is_remembered_as_a_tx():
     (f"look up {BLOCK}", "tx_hashes"),
 ])
 def test_user_text_uses_the_word_before_the_hash(text, kind):
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.add_user_message("s", text)
     mem = ctx.get_memory("s")
     assert getattr(mem, kind) == [BLOCK]
@@ -96,7 +96,7 @@ def test_user_text_uses_the_word_before_the_hash(text, kind):
 
 
 def test_reply_hash_from_a_block_result_is_a_block():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.add_user_message("s", "show me the latest block")
     ctx.remember_api_result("s", "block_latest_api_blocks_latest", {}, {"hash": BLOCK, "previous_block": PREV})
     ctx.add_assistant_message("s", f"- **Hash:** `{BLOCK}`\n- **Previous:** `{PREV}`")
@@ -105,7 +105,7 @@ def test_reply_hash_from_a_block_result_is_a_block():
 
 
 def test_tx_listed_by_a_block_endpoint_stays_a_tx():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.remember_api_result("s", "block_txs_api_blocks_hash_or_number_txs", {"hash_or_number": BLOCK}, [TX])
     ctx.add_assistant_message("s", f"The block has one transaction: `{TX}`")
     mem = ctx.get_memory("s")

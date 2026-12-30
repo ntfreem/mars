@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mars import agent as agent_mod  # noqa: E402
 from mars.agent import MarsAgent  # noqa: E402
-from mars.context import ConversationContext, find_partial_references  # noqa: E402
+from mars.plugins.cardano.memory import find_partial_references, resolve_partial_references  # noqa: E402
+from tests.cardano_setup import cardano_context, cardano_memory  # noqa: E402
 
 ADDR = "addr1qxnfu7yefr2lfdcy5gaxfptvlvzhd5wjxf9t7ezhnrldte6c0pmud52qw72qev3v288350ydkz2yjjar9sej03uzvfss5td45t"
 TX = "43ab5bc909cfa98cdd361d7575ccc6549b2bb96ccd2289bc66238877b7d6192b"
@@ -102,24 +103,24 @@ def test_tx_ending_92b_resolves_to_the_full_hash_from_an_earlier_api_result(monk
 
 
 def test_shortened_form_from_the_reply_also_resolves():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.remember_api_result("s", "address_transactions", {"address": ADDR}, TXS)
     for text in ("details of 43ab5bc9...7d6192b", "details of 43ab5bc9…7d6192b", "the one starting with 43ab5bc9",
                  "tx ending in 7d6192b"):
-        [r] = ctx.resolve_partial_references("s", text)
+        [r] = resolve_partial_references(cardano_memory(ctx, "s"), text)
         assert [m["value"] for m in r["matches"]] == [TX], text
 
 
 def test_unknown_fragment_tells_the_model_not_to_guess(monkeypatch):
     a = _agent()
-    note = a._partial_reference_note("fresh", "show me all inputs for tx ending 92b")
+    note = a.plugins[0]._partial_reference_note(cardano_memory(a._context, "fresh"), "show me all inputs for tx ending 92b")
     assert "matches nothing remembered" in note and "Do not guess" in note
 
 
 def test_ambiguous_fragment_lists_candidates():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.remember_api_result("s", "address_transactions", {}, TXS)
-    [r] = ctx.resolve_partial_references("s", "the tx starting with 0000")
+    [r] = resolve_partial_references(cardano_memory(ctx, "s"), "the tx starting with 0000")
     assert len(r["matches"]) > 1
 
 
@@ -133,7 +134,7 @@ def test_failed_calls_are_not_remembered(monkeypatch):
 
 
 def test_all_api_identifiers_are_kept_in_full_and_prompt_lists_them_in_full():
-    ctx = ConversationContext()
+    ctx = cardano_context()
     ctx.remember_api_result("s", "address_transactions", {"address": ADDR}, TXS)
     mem = ctx.get_memory("s")
     assert {v for v, _k, _l in mem.seen} >= set(OTHER) | {TX, BLOCK}

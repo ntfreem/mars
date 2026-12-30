@@ -58,8 +58,9 @@ environment variables below.
 | `MARS_CONFIG` | no, but set it | — | web server: the config file. Without it the Cardano setup is built from these variables (deprecated). |
 | `ANTHROPIC_API_KEY` | yes | — | everything |
 | `GRIDSCAN_API_KEY` | yes (in practice) | — | everything |
-| `CARDANO_KB_BASE_URL`, `CARDANO_KB_API_KEY` | no | — | the knowledge base; left out when the URL is unset |
-| `CARDANO_KB_API_ENABLED`, `MIDNIGHT_API_ENABLED` | no | `true` with `MARS_CONFIG` | set `false` to leave an API out |
+| `BRIDGEBOT_KB_URL`, `BRIDGEBOT_KB_API_KEY` | no | — | the knowledge base (`bridgebot_kb`); left out when the URL is unset. Without `MARS_CONFIG`: `CARDANO_KB_BASE_URL`, `CARDANO_KB_API_KEY` |
+| `BRIDGEBOT_KB_API_KEY_PUBLIC`, `BRIDGEBOT_KB_API_KEY_FULL` | with a callers file | — | the knowledge base keys for public-tier and full-tier callers |
+| `BRIDGEBOT_KB_ENABLED`, `MIDNIGHT_API_ENABLED` | no | `true` | set `false` to leave an API out |
 | `AGENT_MODEL` | no | `claude-sonnet-5-5` | web server only (the CLI uses `--model`) |
 | `GRIDSCAN_BASE_URL` | no | `https://ada.api.gridscan.io` | web server only (the CLI uses `--base-url`) |
 | `AGENT_TEST_PORT` | no | `8099` | `python -m mars.server` only |

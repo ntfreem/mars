@@ -1,23 +1,13 @@
 """
-Multi-API registry for V2.
-
-Manages multiple API integrations (Gridscan, Cardano KB, etc.),
-each with its own spec, tools, client, and configuration.
+The API registry: every configured API, each with its OpenAPI description, tools, client and settings.
 """
 import asyncio
 import logging
 import os
+from dataclasses import replace
 from typing import Optional
 
-from mars.config import (
-    APIRegistration,
-    AgentConfig,
-    default_gridscan_registration,
-    default_cardano_kb_registration,
-    default_midnight_registration,
-    KB_INTERNAL_OPERATIONS,
-    KB_EXCLUDED_OPERATIONS,
-)
+from mars.config import APIRegistration, AgentConfig
 from mars.spec_loader import (
     load_openapi_spec,
     load_openapi_spec_file,
@@ -52,13 +42,13 @@ class APIRegistry:
         await registry.initialize()
 
         # Get all tools for a specific API
-        kb_tools = registry.get_tools("cardano_kb")
+        kb_tools = registry.get_tools("helpdesk")
 
         # Get the right client for a tool call
-        client, tool_def = registry.resolve_tool("cardano_kb_searchHybrid")
+        client, tool_def = registry.resolve_tool("helpdesk_listTickets")
 
         # Health check
-        status = await registry.health_check("cardano_kb")
+        status = await registry.health_check("helpdesk")
     """
 
     def __init__(self, config: AgentConfig):
@@ -91,10 +81,33 @@ class APIRegistry:
         """APIs that loaded at least one tool."""
         return [a for a, e in self._apis.items() if e.registration.enabled and e.tools]
 
-    def add_api(self, api_id: str, tools: list[dict], client, name: str = "") -> None:
+    def registration(self, api_id: str) -> Optional[APIRegistration]:
+        """The configured registration of an API, loaded or not."""
+        entry = self._apis.get(api_id)
+        if entry:
+            return entry.registration
+        return next((r for r in self._config.api_registrations if r.api_id == api_id), None)
+
+    def apis_with_access(self, policy: str) -> list[str]:
+        """Configured APIs with this access policy (e.g. "workspace_knowledge")."""
+        regs = {r.api_id: r for r in self._config.api_registrations}
+        regs.update({a: e.registration for a, e in self._apis.items()})
+        return [a for a, r in regs.items() if r.access == policy]
+
+    def add_api(self, api_id: str, tools: list[dict], client, name: str = "", **fields) -> None:
         """Register an API from ready-made tool definitions and a client (anything with ``call_tool``),
-        without loading an OpenAPI description: for embedding MARS with your own client, and for tests."""
-        entry = APIEntry(APIRegistration(api_id=api_id, name=name or api_id))
+        without loading an OpenAPI description: for embedding MARS with your own client, and for tests.
+        Its settings are the configured registration with this id, if any, plus ``fields``
+        (APIRegistration field names, e.g. transforms=[...])."""
+        configured = next((r for r in self._config.api_registrations if r.api_id == api_id), None)
+        reg = replace(configured) if configured else APIRegistration(api_id=api_id, name=name or api_id)
+        if name:
+            reg.name = name
+        for k, v in fields.items():
+            if not hasattr(reg, k):
+                raise TypeError(f"add_api: unknown field {k!r}")
+            setattr(reg, k, v)
+        entry = APIEntry(reg)
         entry.tools = [{"description": "", "input_schema": {"type": "object", "properties": {}}, **t,
                         "_api_id": t.get("_api_id") or api_id} for t in tools]
         entry.tool_map = {t["name"]: t for t in entry.tools}
@@ -146,10 +159,6 @@ class APIRegistry:
                 return self._summary()
 
             registrations = self._config.api_registrations
-            if not registrations:
-                logger.warning("No APIs configured: building the Cardano setup from environment variables. This "
-                               "fallback is deprecated; set MARS_CONFIG to a config file (see config/cardano.yaml).")
-                registrations = self._build_legacy_registrations()
 
             for reg in registrations:
                 if not reg.enabled:
@@ -188,49 +197,6 @@ class APIRegistry:
                     )
                 else:
                     self._global_tool_map[name] = (api_id, tool)
-
-    def _build_legacy_registrations(self) -> list[APIRegistration]:
-        """Build API registrations from V1 config fields (backward compatibility)."""
-        cfg = self._config
-        gridscan = default_gridscan_registration()
-        gridscan.api_key = cfg.gridscan_api_key
-        gridscan.base_url = cfg.gridscan_base_url
-        gridscan.openapi_url = cfg.openapi_spec_url
-        gridscan.max_requests_per_minute = cfg.max_requests_per_minute
-        gridscan.request_timeout = cfg.request_timeout
-        gridscan.excluded_operations = cfg.excluded_endpoints
-        gridscan.included_tags = cfg.included_tags
-
-        # Only include Cardano KB if explicitly configured
-        kb_key = os.environ.get("CARDANO_KB_API_KEY", "")
-        kb_base = os.environ.get("CARDANO_KB_BASE_URL", "")
-        kb_enabled = os.environ.get("CARDANO_KB_API_ENABLED", "false").lower() in ("true", "1", "yes")
-
-        result = [gridscan]
-
-        if (kb_enabled or kb_key) and not kb_base:
-            logger.warning("Cardano KB is enabled but CARDANO_KB_BASE_URL is not set: KB not loaded")
-        elif kb_enabled or kb_key:
-            kb = default_cardano_kb_registration()
-            kb.api_key = kb_key
-            kb.base_url = kb_base
-            # Check for local spec file
-            kb_spec_file = os.environ.get("CARDANO_KB_OPENAPI_FILE", "./specs/cardano-kb-openapi.json")
-            if os.path.exists(kb_spec_file):
-                kb.openapi_file = kb_spec_file
-            kb_spec_url = os.environ.get("CARDANO_KB_OPENAPI_URL", "")
-            if kb_spec_url:
-                kb.openapi_url = kb_spec_url
-            kb.enabled = True
-            result.append(kb)
-
-        # The Midnight redemption schedule needs no key, so it is on unless switched off.
-        if os.environ.get("MIDNIGHT_API_ENABLED", "true").lower() not in ("false", "0", "no"):
-            midnight = default_midnight_registration()
-            midnight.base_url = os.environ.get("MIDNIGHT_BASE_URL", "") or midnight.base_url
-            result.append(midnight)
-
-        return result
 
     async def _init_api(self, entry: APIEntry):
         """Load spec, build tools, create client for one API."""
@@ -296,6 +262,8 @@ class APIRegistry:
             api_id=reg.api_id,
             extra_headers=reg.extra_headers,
             max_log_entries=self._config.max_call_log_entries,
+            access_policy=reg.access,
+            key_by_tier=reg.key_by_tier,
         )
 
         entry.healthy = True
@@ -313,26 +281,10 @@ class APIRegistry:
             return {"status": "not_configured", "detail": f"API '{api_id}' has no base_url configured"}
 
         try:
-            # A health check set in the config file wins; otherwise the built-in one for this API.
+            # The configured health URL or path; without one, any answer below 500 from the base URL.
             reg = entry.registration
-            if reg.health_url or reg.health_path:
-                url = reg.health_url or f"{reg.base_url}{reg.health_path}"
-                resp = await entry.client._client.get(url, headers=reg.extra_headers or None, timeout=5)
-            elif api_id == "cardano_kb":
-                resp = await entry.client._client.get(
-                    f"{entry.registration.base_url}/v1/health",
-                    timeout=5,
-                )
-            elif not (entry.registration.openapi_url or api_id == "gridscan"):
-                # No health endpoint and no remote spec (Midnight): any answer below 500 means it is up.
-                resp = await entry.client._client.get(
-                    entry.registration.base_url, headers=entry.registration.extra_headers, timeout=5)
-            else:
-                # Gridscan doesn't have a standard health endpoint; try the spec URL
-                resp = await entry.client._client.get(
-                    entry.registration.openapi_url or f"{entry.registration.base_url}/api/openapi.json",
-                    timeout=5,
-                )
+            url = reg.health_url or f"{reg.base_url}{reg.health_path}"
+            resp = await entry.client._client.get(url, headers=reg.extra_headers or None, timeout=5)
             entry.healthy = resp.status_code < 500
             return {
                 "status": "ok" if entry.healthy else "unhealthy",

@@ -6,8 +6,8 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from mars.config import MIDNIGHT_INSTRUCTIONS  # noqa: E402
-from mars.identifiers import bech32_encode  # noqa: E402
+from tests.cardano_setup import MIDNIGHT_INSTRUCTIONS  # noqa: E402
+from mars.plugins.cardano.identifiers import bech32_encode  # noqa: E402
 
 ADDR = bech32_encode("addr", bytes([0x01]) + bytes(range(1, 57)))
 STAKE = bech32_encode("stake", bytes([0xE1]) + bytes(range(1, 29)))
@@ -20,22 +20,11 @@ class _Client:
         return dict(NOT_FOUND)
 
 
-class _Reg:
-    def resolve_tool(self, name):
-        return _Client(), None
-
-
-def _agent(tools):
-    from mars.agent import MarsAgent
-    a = MarsAgent.__new__(MarsAgent)
-    a._tool_map = {t["name"]: t for t in tools}
-    a._v2_mode = True
-    a._registry = _Reg()
-    return a
-
-
 def _run(name, args, api_id="gridscan"):
-    a = _agent([{"name": name, "_api_id": api_id}])
+    from mars.agent import MarsAgent
+    from tests.cardano_setup import cardano_config
+    a = MarsAgent(config=cardano_config(anthropic_api_key="t"))
+    a.add_api(api_id, [{"name": name}], _Client())
     return asyncio.run(a._execute_tool(name, args))
 
 

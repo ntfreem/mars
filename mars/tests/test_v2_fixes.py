@@ -21,7 +21,8 @@ import pytest
 import mars.agent as agent_mod
 from mars.agent import MarsAgent, LOAD_MORE_TOOLS
 from mars.api_client import CircuitBreaker, ApiClient
-from mars.config import AgentConfig, default_cardano_kb_registration, default_gridscan_registration
+from mars.config import AgentConfig
+from tests.cardano_setup import default_bridgebot_kb_registration, default_gridscan_registration
 from mars.registry import APIEntry, APIRegistry
 
 STAKE = "stake1" + "u" * 53
@@ -55,10 +56,10 @@ def _v2_agent(routing_mode="auto"):
     tools = {
         "gridscan": [_tool("gridscan", "block_latest_api_blocks_latest_get", "/api/blocks/latest"),
                      _tool("gridscan", "pool_delegators_api_pools__pool_id__delegators_get", "/api/pools/x/delegators")],
-        "cardano_kb": [_tool("cardano_kb", "searchHybrid", "/v1/search/hybrid")],
+        "bridgebot_kb": [_tool("bridgebot_kb", "searchHybrid", "/v1/search/hybrid")],
     }
-    regs = {"gridscan": default_gridscan_registration(), "cardano_kb": default_cardano_kb_registration()}
-    clients = {"gridscan": FakeClient("gridscan", {"height": 1}), "cardano_kb": FakeClient("cardano_kb", {"results": []})}
+    regs = {"gridscan": default_gridscan_registration(), "bridgebot_kb": default_bridgebot_kb_registration()}
+    clients = {"gridscan": FakeClient("gridscan", {"height": 1}), "bridgebot_kb": FakeClient("bridgebot_kb", {"results": []})}
     for api_id, reg in regs.items():
         entry = APIEntry(reg)
         entry.tools = tools[api_id]
@@ -67,7 +68,7 @@ def _v2_agent(routing_mode="auto"):
         agent._registry._apis[api_id] = entry
         for t in tools[api_id]:
             agent._registry._global_tool_map[t["name"]] = (api_id, t)
-    agent._tools = tools["gridscan"] + tools["cardano_kb"]
+    agent._tools = tools["gridscan"] + tools["bridgebot_kb"]
     agent._tool_map = {t["name"]: t for t in agent._tools}
     agent._initialized = True
     return agent, clients
@@ -100,9 +101,9 @@ async def test_concept_question_with_the_still_routes_to_kb():
     agent, _ = _v2_agent()
 
     async def llm(*a, **k):
-        return "cardano_kb"
+        return "bridgebot_kb"
     agent._classify_with_llm = llm
-    assert await agent._route_request("What is the eUTXO model?", "s") == {"cardano_kb"}
+    assert await agent._route_request("What is the eUTXO model?", "s") == {"bridgebot_kb"}
 
 
 # ---- 2 and 6. load_more_tools; "both" remembered ----
@@ -113,7 +114,7 @@ def test_combined_mode_can_load_the_full_tool_set(monkeypatch):
     script = [
         _reply(tool=LOAD_MORE_TOOLS, args=json.dumps({"api": "gridscan"}), call_id="c1"),
         _reply(tool="gridscan_pool_delegators_api_pools__pool_id__delegators_get", call_id="c2"),
-        _reply(tool="cardano_kb_searchHybrid", call_id="c3"),
+        _reply(tool="bridgebot_kb_searchHybrid", call_id="c3"),
         _reply("done"),
     ]
 
@@ -127,8 +128,8 @@ def test_combined_mode_can_load_the_full_tool_set(monkeypatch):
     assert LOAD_MORE_TOOLS in seen_tools[0] and delegators not in seen_tools[0]   # priority subset
     assert delegators in seen_tools[1]                                          # loaded on request
     assert clients["gridscan"].calls == [delegators]
-    assert [c["tool"] for c in result["tool_calls"]] == [delegators, "cardano_kb_searchHybrid"]  # meta tool not reported
-    assert result["apis_used"] == ["cardano_kb", "gridscan"]
+    assert [c["tool"] for c in result["tool_calls"]] == [delegators, "bridgebot_kb_searchHybrid"]  # meta tool not reported
+    assert result["apis_used"] == ["bridgebot_kb", "gridscan"]
     assert agent.get_session_memory("s")["last_api_consulted"] == "both"
 
 
@@ -177,14 +178,14 @@ async def test_half_open_lets_one_probe_through():
 async def test_a_failed_api_is_reported_and_the_others_still_work(tmp_path):
     good = tmp_path / "good.json"
     good.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/v1/ping": {"get": {"operationId": "ping"}}}}))
-    regs = [default_gridscan_registration(), default_cardano_kb_registration()]
+    regs = [default_gridscan_registration(), default_bridgebot_kb_registration()]
     regs[0].openapi_url, regs[0].openapi_file = "", str(tmp_path / "missing.json")   # can't load
     regs[1].openapi_file, regs[1].base_url, regs[1].approved_operations = str(good), "http://kb", None
     agent = MarsAgent(config=AgentConfig(anthropic_api_key="t", api_registrations=regs))
     await agent.initialize()
-    assert agent.tool_names == ["cardano_kb_ping"]
+    assert agent.tool_names == ["bridgebot_kb_ping"]
     assert agent.registry.get_api("gridscan").healthy is False and not agent.registry.get_tools("gridscan")
-    assert await agent._route_request("show me the latest block", "s") == {"cardano_kb"}
+    assert await agent._route_request("show me the latest block", "s") == {"bridgebot_kb"}
     await agent.close()
 
 
@@ -213,21 +214,21 @@ def test_routing_classifier_leaves_room_for_thinking(monkeypatch):
         seen.update(params)
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="KB_ONLY"))])
     monkeypatch.setattr(agent_mod.litellm, "acompletion", acompletion)
-    assert asyncio.run(agent._classify_with_llm("Tell me about governance", "s")) == "cardano_kb"
+    assert asyncio.run(agent._classify_with_llm("Tell me about governance", "s")) == "bridgebot_kb"
     assert seen["max_tokens"] >= 1024
 
 
 def test_combined_mode_note_names_no_tool_that_does_not_exist():
     """The note's example "pool delegators" led the model to invent a tool Gridscan doesn't have."""
     agent, _ = _v2_agent()
-    prompt = agent._build_system_prompt("s", {"gridscan", "cardano_kb"}, priority_mode=True)
+    prompt = agent._build_system_prompt("s", {"gridscan", "bridgebot_kb"}, priority_mode=True)
     assert LOAD_MORE_TOOLS in prompt and "delegators" not in prompt
 
 
 def test_kb_instructions_cover_an_unavailable_knowledge_base():
-    from mars.config import CARDANO_KB_INSTRUCTIONS as ins
+    from tests.cardano_setup import KB_INSTRUCTIONS as ins
     agent, _ = _v2_agent()
-    prompt = agent._build_system_prompt("s", {"cardano_kb"})
+    prompt = agent._build_system_prompt("s", {"bridgebot_kb"})
     assert ins in prompt
     for phrase in ("could not be reached", "not supported by retrieved documentation",
                    "Never cite a document title", "avoid definitive claims", "which part is unavailable"):
@@ -243,8 +244,8 @@ def _no_classifier(agent, monkeypatch):
 @pytest.mark.parametrize("msg,expected", [
     ("What is the latest block?", {"gridscan"}),
     ("What is the current Cardano epoch?", {"gridscan"}),
-    ("What is CIP-30?", {"cardano_kb"}),
-    ("How does staking work?", {"cardano_kb"}),
+    ("What is CIP-30?", {"bridgebot_kb"}),
+    ("How does staking work?", {"bridgebot_kb"}),
 ])
 def test_deterministic_routes_after_precutover_fix(msg, expected, monkeypatch):
     agent, _ = _v2_agent()
@@ -277,9 +278,9 @@ def test_weak_concept_match_alone_goes_to_the_classifier(msg, monkeypatch):
 
     async def classify(m, session_id):
         asked.append(m)
-        return "cardano_kb"
+        return "bridgebot_kb"
     monkeypatch.setattr(agent, "_classify_with_llm", classify)
-    assert asyncio.run(agent._route_request(msg, "s")) == {"cardano_kb"} and asked == [msg]
+    assert asyncio.run(agent._route_request(msg, "s")) == {"bridgebot_kb"} and asked == [msg]
 
 
 @pytest.mark.parametrize("msg", [
@@ -294,7 +295,7 @@ def test_concept_plus_live_figure_is_ambiguous(msg, monkeypatch):
         asked.append(m)
         return "both"
     monkeypatch.setattr(agent, "_classify_with_llm", classify)
-    assert asyncio.run(agent._route_request(msg, "s")) == {"gridscan", "cardano_kb"} and asked
+    assert asyncio.run(agent._route_request(msg, "s")) == {"gridscan", "bridgebot_kb"} and asked
 
 
 def test_concept_clause_next_to_a_data_request_is_not_routed_to_one_api(monkeypatch):
@@ -307,11 +308,11 @@ def test_concept_clause_next_to_a_data_request_is_not_routed_to_one_api(monkeypa
         return "both"
     monkeypatch.setattr(agent, "_classify_with_llm", classify)
     got = asyncio.run(agent._route_request("What is the NIGHT token and what is the current Cardano epoch?", "s"))
-    assert asked and got == {"gridscan", "cardano_kb"}
+    assert asked and got == {"gridscan", "bridgebot_kb"}
 
 
 def test_kb_instructions_cover_time_sensitive_documentation():
-    from mars.config import CARDANO_KB_INSTRUCTIONS as ins
+    from tests.cardano_setup import KB_INSTRUCTIONS as ins
     assert "not as verified current facts" in ins and "deadlines" in ins
 
 
@@ -321,5 +322,7 @@ def test_kb_without_base_url_is_not_registered(monkeypatch):
     monkeypatch.setenv("CARDANO_KB_API_ENABLED", "true")
     monkeypatch.setenv("CARDANO_KB_API_KEY", "ckb_x_y")
     monkeypatch.delenv("CARDANO_KB_BASE_URL", raising=False)
-    regs = APIRegistry(AgentConfig())._build_legacy_registrations()
-    assert "cardano_kb" not in [r.api_id for r in regs]
+    from mars.config_file import legacy_config
+    regs = legacy_config(AgentConfig()).api_registrations
+    kb = next(r for r in regs if r.api_id == "bridgebot_kb")
+    assert kb.unavailable_reason == "not configured: BRIDGEBOT_KB_URL not set"     # skipped, and says why

@@ -19,8 +19,8 @@ Security settings (environment variables):
     AGENT_CALLERS_FILE  Per-application keys and limits (see access.py). When set, AGENT_API_KEY is not
                         used: each application sends its own key in X-API-Key and the workspace it acts
                         for in X-Workspace-Id; sessions, logs and knowledge are limited to that caller.
-    CARDANO_KB_API_KEY_PUBLIC / CARDANO_KB_API_KEY_FULL
-                        Knowledge Base keys for public-tier and full-tier callers (AGENT_CALLERS_FILE).
+    MARS_CONFIG         The config file listing the agent's APIs (e.g. config/cardano.yaml). Each
+                        knowledge API's keys for public-tier and full-tier callers are its auth.key_by_tier.
 """
 import hmac
 import os
@@ -44,7 +44,7 @@ logger = logging.getLogger("mars.server")
 
 app = FastAPI(
     title="MARS (Multi API Router Service)",
-    description="Test interface for the Cardano Gridscan AI Agent",
+    description="Chat and API for an agent that answers from the APIs in its config",
     version="1.0.0",
 )
 
@@ -114,18 +114,43 @@ async def startup():
         config = load_config(config_file, base=config)
         logger.info(f"Config file: {config_file} ({len(config.api_registrations)} APIs)")
     _agent = MarsAgent(config=config)
+    access.configure([r.api_id for r in _agent.config.api_registrations],
+                     _agent.registry.apis_with_access(access.WORKSPACE_KNOWLEDGE))
+    if config_file and any(k.startswith("CARDANO_KB_") for k in os.environ):
+        logger.warning("CARDANO_KB_* variables are not read with a config file: config/cardano.yaml uses "
+                       "BRIDGEBOT_KB_URL, BRIDGEBOT_KB_API_KEY, BRIDGEBOT_KB_API_KEY_PUBLIC/FULL and BRIDGEBOT_KB_ENABLED")
     loaded = access.load_callers()
     if loaded:
         logger.info(f"Callers file loaded: {', '.join(sorted(loaded))} (AGENT_API_KEY is not used)")
         for c in loaded.values():
-            if not access.kb_key_for(c):
-                logger.warning(f"No Knowledge Base key for caller {c.caller_id} ({c.tier} tier): "
-                               f"its Knowledge Base requests will be refused")
+            for api_id in _knowledge_apis():
+                if not _tier_key(api_id, c.tier):
+                    logger.warning(f"No {api_id} key for caller {c.caller_id} ({c.tier} tier, auth.key_by_tier): "
+                                   f"its {api_id} requests will be refused")
     elif not os.environ.get("AGENT_API_KEY"):
         logger.warning("AGENT_API_KEY is not set: anyone who can reach this server can chat (on your "
                        "Anthropic bill) and read every session. Set it before exposing the server.")
     # Lazy init — tools loaded on first chat call
     logger.info("Agent created (tools load on first request)")
+
+
+def _knowledge_apis() -> list[str]:
+    """APIs with the workspace_knowledge policy (the knowledge base), in config order."""
+    return _agent.registry.apis_with_access(access.WORKSPACE_KNOWLEDGE) if _agent else []
+
+
+def _tier_key(api_id: str, tier: str) -> str:
+    reg = _agent.registry.registration(api_id) if _agent else None
+    return (reg.key_by_tier.get(tier) or "") if reg else ""
+
+
+def _knowledge_tool(operation: str):
+    """(client, tool_def) for an operation of the first knowledge API that has it, or (None, None)."""
+    for api_id in _knowledge_apis():
+        client, tool_def = _tool(f"{api_id}_{operation}")
+        if client:
+            return client, tool_def
+    return None, None
 
 
 @app.on_event("shutdown")
@@ -139,7 +164,7 @@ async def shutdown():
 class ChatRequest(BaseModel):
     message: str
     session_id: str = ""
-    # Optional narrowing to some of the caller's APIs ("gridscan", "cardano_kb"); never widens.
+    # Optional narrowing to some of the caller's APIs (configured API ids); never widens.
     apis: list[str] | None = None
     # The caller's Anthropic key for this request (BridgeBot's API Integrations key); else
     # ANTHROPIC_API_KEY. Used for this request only, never stored or logged.
@@ -263,7 +288,7 @@ async def whoami(request: Request):
         return {"caller_id": None, "mode": "single-key" if os.environ.get("AGENT_API_KEY") else "open"}
     out = caller.describe()
     out["workspace"] = _workspace(request) or None
-    out["knowledge_base_key_configured"] = bool(access.kb_key_for(caller))
+    out["knowledge_base_key_configured"] = any(_tier_key(a, caller.tier) for a in _knowledge_apis())
     out["mode"] = "per-caller"
     return out
 
@@ -276,8 +301,8 @@ def _tool(name: str):
 @app.get("/api/status")
 async def status(request: Request, deep: bool = False):
     """Service status for dashboards: version, tool counts and upstream API state. With deep=true it
-    also checks each upstream API's reachability and this server's credentials for it: one cheap
-    Gridscan call and one Knowledge Base capabilities call, returning no knowledge or chain data."""
+    also checks each upstream API's reachability and, for an API with a health auth_check, this server's
+    credentials for it: one cheap call, whose data is not returned."""
     if not _agent:
         raise HTTPException(500, "Agent not initialized")
     if not _agent._initialized:
@@ -310,22 +335,17 @@ async def status(request: Request, deep: bool = False):
                 check = await _agent.registry.health_check(api_id)
                 info["reachable"] = check.get("status") == "ok"
                 info["reachability_ms"] = int((time.monotonic() - t0) * 1000)
-                if api_id == "cardano_kb":
-                    client, tool_def = _tool("cardano_kb_getCapabilities")
-                    r = await client.call_tool(tool_def, {}) if client else {"success": False, "status_code": 0, "data": "not loaded"}
+                reg = _agent.registry.registration(api_id)
+                if reg and reg.auth_check:
+                    client, tool_def = _tool(f"{api_id}_{reg.auth_check}")
+                    r = (await client.call_tool(tool_def, {}) if client else
+                         {"success": False, "status_code": 0, "data": f"no {reg.auth_check} tool"})
                     data = r.get("data") if isinstance(r.get("data"), dict) else {}
                     info["auth"] = {"ok": bool(r.get("success")), "status_code": r.get("status_code"),
                                     "duration_ms": r.get("duration_ms"),
-                                    "knowledge_classes": data.get("your_data_classes"),
                                     "detail": None if r.get("success") else str(r.get("data"))[:200]}
-                elif api_id == "gridscan":
-                    # The latest block: small, needs the key, no chain data is returned to the caller.
-                    name = next((t["name"] for t in entry_tools(api_id) if t.get("_path") == "/api/blocks/latest"), None)
-                    client, tool_def = _tool(name) if name else (None, None)
-                    r = await client.call_tool(tool_def, {}) if client else {"success": False, "status_code": 0, "data": "no latest-block tool"}
-                    info["auth"] = {"ok": bool(r.get("success")), "status_code": r.get("status_code"),
-                                    "duration_ms": r.get("duration_ms"),
-                                    "detail": None if r.get("success") else str(r.get("data"))[:200]}
+                    if reg.access == access.WORKSPACE_KNOWLEDGE:
+                        info["auth"]["knowledge_classes"] = data.get("your_data_classes")
         finally:
             if token is not None:
                 access.current.reset(token)
@@ -369,7 +389,7 @@ def _evidence_access(request: Request):
     if not workspace:
         raise HTTPException(400, "Send the workspace in the X-Workspace-Id header")
     acc = access.access_for(caller, workspace)
-    if "cardano_kb" not in acc.apis:
+    if not any(a in acc.apis for a in _knowledge_apis()):
         raise HTTPException(403, "This key may not use the Knowledge Base")
     return acc
 
@@ -380,7 +400,7 @@ async def _knowledge_available(acc) -> bool | None:
     hit = _available_cache.get(key)
     if hit and time.time() - hit[0] < 60:
         return hit[1]
-    client, tool_def = _tool("cardano_kb_listEntries")
+    client, tool_def = _knowledge_tool("listEntries")
     if not client:
         return None
     r = await client.call_tool(tool_def, {"limit": 1, "is_active": True, "fields": "identifiers"})
@@ -395,9 +415,8 @@ class ToolCallRequest(BaseModel):
     arguments: dict = Field(default_factory=dict)
 
 
-# APIs whose tools can be called directly (fixed lookups, no model). The Knowledge Base is not one of
-# them: its results go through /api/evidence, which applies the caller's knowledge limits.
-DIRECT_CALL_APIS = frozenset({"gridscan", "midnight"})
+# Tools of any API can be called directly (fixed lookups, no model), except an API with an access policy
+# (the knowledge base): its results go through /api/evidence, which applies the caller's knowledge limits.
 
 
 @app.post("/api/tools/{tool_name}/call")
@@ -415,8 +434,9 @@ async def call_tool(tool_name: str, req: ToolCallRequest, request: Request):
     if not client:
         raise HTTPException(404, f"Unknown tool: {tool_name}")
     api_id = tool_def.get("_api_id") or ""
-    if api_id not in DIRECT_CALL_APIS or tool_def.get("_method") != "GET":
-        raise HTTPException(403, "Only read-only Gridscan and Midnight tools can be called directly")
+    reg = _agent.registry.registration(api_id)
+    if not reg or reg.access or tool_def.get("_method") != "GET":
+        raise HTTPException(403, "Only read-only tools of APIs without an access policy can be called directly")
     acc = access.access_for(caller, _workspace(request)) if caller else None
     if acc is not None and api_id not in acc.apis:
         raise HTTPException(403, f"This key may not use the {api_id} API")
@@ -441,10 +461,10 @@ class IdentifyRequest(BaseModel):
 
 @app.post("/api/identify")
 async def identify(req: IdentifyRequest, request: Request):
-    """What each Cardano identifier in a text really is: payment or stake address, pool or DRep ID,
-    asset, transaction or block hash, and whether it's mistyped or cut off. Prefixes and checksums
-    are checked here; a 64-hex hash is looked up on GridScan (transaction, then block) when lookup is
-    on and the caller may use GridScan. No model is involved."""
+    """The identifiers in a text, from the plug-ins that recognise them (none without one). With the cardano
+    plug-in: payment or stake address, pool or DRep ID, asset, transaction or block hash, and whether it's
+    mistyped or cut off; a 64-hex hash is looked up on the chain API when lookup is on and the caller may
+    use it. No model is involved."""
     if not _agent:
         raise HTTPException(500, "Agent not initialized")
     caller = _caller(request)
@@ -474,7 +494,7 @@ async def evidence(req: EvidenceRequest, request: Request):
         raise HTTPException(422, f"Unknown group(s): {', '.join(bad)}; use {', '.join(EVIDENCE_GROUPS)}")
     if not _agent._initialized:
         await _agent.initialize()
-    client, tool_def = _tool("cardano_kb_searchHybrid")
+    client, tool_def = _knowledge_tool("searchHybrid")
     if not client:
         raise HTTPException(503, "The Knowledge Base is not loaded")
     started = time.monotonic()
@@ -513,7 +533,7 @@ async def evidence_entries(req: EntriesRequest, request: Request):
     acc = _evidence_access(request)
     if not _agent._initialized:
         await _agent.initialize()
-    client, tool_def = _tool("cardano_kb_getEntry")
+    client, tool_def = _knowledge_tool("getEntry")
     if not client:
         raise HTTPException(503, "The Knowledge Base is not loaded")
     token = access.current.set(acc)

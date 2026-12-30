@@ -1,11 +1,8 @@
 # MARS (Multi API Router Service), formerly the Gridscan agent.
 #
-# A standalone, pip-installable module that gives an AI model
-# (Anthropic Claude) tool-calling access to Cardano blockchain data
-# (Gridscan API) and Cardano technical knowledge (Cardano KB API).
-#
-# V2 adds intelligent dual-API retrieval, dynamic cross-API context
-# engineering, and combined evidence-based responses.
+# A pip-installable module that gives an AI model (Anthropic Claude) tool-calling access to any set
+# of APIs with an OpenAPI description, listed in a config file (config/cardano.yaml is the Cardano
+# setup). Domain logic, such as Cardano identifiers, comes from plug-ins (mars.plugins).
 #
 # Quick start:
 #   from mars import MarsAgent

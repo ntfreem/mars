@@ -94,7 +94,7 @@ Errors:
 
 | Method and path | Returns |
 |---|---|
-| `GET /api/health` | `{"status": "ok", "tools_loaded": 90, "initialized": true, "apis": {"gridscan": {...}, ...}, "unavailable": {"cardano_kb": {"name": ..., "reason": ...}}}` (tools load on the first chat) |
+| `GET /api/health` | `{"status": "ok", "tools_loaded": 90, "initialized": true, "apis": {"gridscan": {...}, ...}, "unavailable": {"bridgebot_kb": {"name": ..., "reason": ...}}}` (tools load on the first chat) |
 | `GET /api/tools` | `{"count": 89, "tools": ["account_summary_...", ...]}` |
 | `GET /api/sessions` | `{"sessions": ["user-42", ...]}`: sessions active within the last hour |
 | `GET /api/sessions/{id}/memory` | Identifiers the session remembers (addresses, tx and block hashes, pool IDs, last entity) |

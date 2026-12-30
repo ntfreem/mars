@@ -24,11 +24,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from mars.config import (
-    AgentConfig,
-    default_gridscan_registration,
-    default_cardano_kb_registration,
-)
+from mars.config import AgentConfig
+from tests.cardano_setup import default_gridscan_registration, default_bridgebot_kb_registration
 from mars.registry import APIRegistry
 from mars.agent import MarsAgent
 
@@ -49,7 +46,7 @@ async def _create_registry():
     gs = default_gridscan_registration()
     gs.api_key = GS_KEY
 
-    kb = default_cardano_kb_registration()
+    kb = default_bridgebot_kb_registration()
     kb.api_key = KB_KEY
     kb.base_url = KB_URL
 
@@ -99,15 +96,15 @@ class TestLiveKB:
     @pytest.mark.asyncio
     async def test_kb_connectivity(self):
         registry = await _create_registry()
-        health = await registry.health_check("cardano_kb")
+        health = await registry.health_check("bridgebot_kb")
         assert health["status"] == "ok", f"KB unhealthy: {health}"
         await registry.close()
 
     @pytest.mark.asyncio
     async def test_kb_hybrid_search(self):
         registry = await _create_registry()
-        client = registry.get_client("cardano_kb")
-        tools = registry.get_tools("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
+        tools = registry.get_tools("bridgebot_kb")
         search_tool = next(t for t in tools if t["_operation_id"] == "searchHybrid")
         result = await client.call_tool(search_tool, {"query": "how does staking work", "limit": 5})
         assert result["success"], f"KB search failed: {result}"
@@ -119,8 +116,8 @@ class TestLiveKB:
     @pytest.mark.asyncio
     async def test_kb_get_cip(self):
         registry = await _create_registry()
-        client = registry.get_client("cardano_kb")
-        tools = registry.get_tools("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
+        tools = registry.get_tools("bridgebot_kb")
         cip_tool = next(t for t in tools if t["_operation_id"] == "getCip")
         result = await client.call_tool(cip_tool, {"number": 30})
         assert result["success"], f"CIP lookup failed: {result}"
@@ -129,14 +126,14 @@ class TestLiveKB:
     @pytest.mark.asyncio
     async def test_kb_auth_header(self):
         registry = await _create_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         assert client.auth_header_name == "X-API-Key"
         await registry.close()
 
     @pytest.mark.asyncio
     async def test_kb_tool_count(self):
         registry = await _create_registry()
-        tools = registry.get_tools("cardano_kb")
+        tools = registry.get_tools("bridgebot_kb")
         assert len(tools) >= 25, f"Expected ≥25 KB tools, got {len(tools)}"
         await registry.close()
 
@@ -144,7 +141,7 @@ class TestLiveKB:
     async def test_kb_openapi_contract_match(self):
         """If we can reach the live spec, verify it matches the local one."""
         registry = await _create_registry()
-        kb_entry = registry.get_api("cardano_kb")
+        kb_entry = registry.get_api("bridgebot_kb")
         if kb_entry and kb_entry.registration.base_url:
             import httpx
             try:
@@ -175,14 +172,14 @@ class TestLiveCrossAPI:
         registry = await _create_registry()
         assert len(registry.api_ids) == 2
         assert "gridscan" in registry.api_ids
-        assert "cardano_kb" in registry.api_ids
+        assert "bridgebot_kb" in registry.api_ids
         await registry.close()
 
     @pytest.mark.asyncio
     async def test_no_credential_crossover(self):
         registry = await _create_registry()
         gs = registry.get_client("gridscan")
-        kb = registry.get_client("cardano_kb")
+        kb = registry.get_client("bridgebot_kb")
         assert gs.auth_header_name != kb.auth_header_name
         assert gs.api_key != kb.api_key
         assert gs.base_url != kb.base_url
@@ -192,7 +189,7 @@ class TestLiveCrossAPI:
     async def test_both_apis_respond(self):
         registry = await _create_registry()
         gs_health = await registry.health_check("gridscan")
-        kb_health = await registry.health_check("cardano_kb")
+        kb_health = await registry.health_check("bridgebot_kb")
         assert gs_health["status"] == "ok"
         assert kb_health["status"] == "ok"
         await registry.close()
@@ -207,7 +204,7 @@ class TestLiveAgentE2E:
     async def agent(self):
         gs = default_gridscan_registration()
         gs.api_key = GS_KEY
-        kb = default_cardano_kb_registration()
+        kb = default_bridgebot_kb_registration()
         kb.api_key = KB_KEY
         kb.base_url = KB_URL
         config = AgentConfig(
@@ -231,7 +228,7 @@ class TestLiveAgentE2E:
     async def test_kb_only_query(self, agent):
         result = await agent.chat("test-kb-1", "What is the eUTXO model?")
         assert result["reply"]
-        assert "cardano_kb" in result.get("apis_used", [])
+        assert "bridgebot_kb" in result.get("apis_used", [])
 
     @pytest.mark.asyncio
     async def test_combined_query(self, agent):
@@ -252,4 +249,4 @@ class TestLiveAgentE2E:
     async def test_tools_command(self, agent):
         result = await agent.chat("test-tools-1", "/tools")
         assert "Gridscan" in result["reply"] or "gridscan" in result["reply"]
-        assert "Knowledge" in result["reply"] or "cardano_kb" in result["reply"]
+        assert "Knowledge" in result["reply"] or "bridgebot_kb" in result["reply"]
