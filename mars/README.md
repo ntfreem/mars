@@ -29,8 +29,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
 export GRIDSCAN_API_KEY=your-gridscan-key
 
 # Optional: the knowledge base (bridgebot-kb-api)
-export CARDANO_KB_BASE_URL=http://your-kb-host:port
-export CARDANO_KB_API_KEY=bbkb_your_key
+export BRIDGEBOT_KB_URL=http://your-kb-host:port
+export BRIDGEBOT_KB_API_KEY=bbkb_your_key
 
 uvicorn mars.server:app --port 8099     # chat UI at http://localhost:8099
 python -m mars.cli                      # or chat in the terminal
@@ -47,7 +47,8 @@ agent:
   name: Helpdesk assistant
   model: claude-sonnet-5-5           # the default
   max_tool_rounds: 10
-  instructions: You answer questions about support tickets.   # omitted: the built-in Cardano instructions
+  instructions: You answer questions about support tickets.   # or {file: helpdesk.md}; omitted: generic ones
+  plugins: []                        # domain logic, e.g. [cardano] (see Plug-ins)
 apis:
   - id: helpdesk                     # tool names become helpdesk_<operationId>
     name: Helpdesk API
@@ -58,16 +59,39 @@ apis:
     operations: {exclude: [deleteTicket]}               # also allow: [...] and tags: [...]
     rate_limit_per_minute: 50
     timeout: 30
-    health: {path: /health}                             # or {url: ...}
+    health: {path: /health, auth_check: whoami}         # or {url: ...}; auth_check: an operation to test the key
+    instructions: Ticket ids look like T-123.           # prompt text while this API is in play (or {file: ...})
+    priority_operations: [getTicket, listTickets]       # shortlist when several APIs are in play
+    companions: [customers]                             # offered whenever this API is
+    transforms: []                                      # result transforms: evidence, or a plug-in's
+    # access: workspace_knowledge                       # per-caller workspace and knowledge limits (below)
 ```
 
 Keys never go in the file: `${VAR}` is read from the environment and `${VAR:-default}` falls back to a
 default. An API whose variable is missing is skipped and reported under `unavailable`. Relative file
-paths are relative to the config file. A misspelt field is an error that names it; fields from later
-steps of the spec (`companions`, `plugins`, `match`, ...) are refused until they exist.
+paths are relative to the config file. A misspelt field is an error that names it; `match` and
+`routing` (step 4 of the spec) are refused until they exist.
 
-Without `MARS_CONFIG`, MARS builds the Cardano setup from the environment variables as before and logs
-that this is deprecated.
+- **`transforms`**: `evidence` (built in) keeps knowledge entries with their sources and returns them as the
+  answer's evidence. Plug-ins add more: `cardano` adds `unix_times_utc` and `cardano_token_amounts`.
+- **`access: workspace_knowledge`**: for an API like bridgebot-kb-api. With a callers file
+  (`AGENT_CALLERS_FILE`) each caller's requests carry only its workspace and knowledge classes, use the key
+  for its tier (`auth.key_by_tier: {public: ..., full: ...}`), and records outside them are dropped. Such an
+  API's tools can't be called directly (`/api/tools/{name}/call`); `/api/evidence` serves its results.
+
+### Plug-ins
+
+Domain logic MARS calls at fixed points, switched on in `agent.plugins`. Without one, nothing
+domain-specific runs. There is one so far:
+
+- **`cardano`** (`plugins: [{cardano: {chain_api: gridscan}}]`): checks the Cardano identifiers in each
+  question (bech32 prefixes and checksums; a 64-hex hash is looked up on `chain_api` to tell a transaction
+  from a block), remembers identifiers so "that address" or "the tx ending 92b" resolve, writes shortened
+  ones in full in replies, treats `chain_api`'s 404 on a valid address as "never used", provides
+  `/api/identify`, and adds the two transforms above.
+
+Without `MARS_CONFIG`, MARS loads `config/cardano.yaml` with the old variable names (`CARDANO_KB_BASE_URL`,
+`CARDANO_KB_API_KEY`, ...) and logs that this is deprecated.
 
 In your own code:
 

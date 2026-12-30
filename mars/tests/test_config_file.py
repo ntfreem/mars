@@ -1,7 +1,6 @@
 """Spec 001, step 2: the config file, and one path for any number of APIs."""
 import asyncio
 import json
-from dataclasses import fields
 from pathlib import Path
 
 import pytest
@@ -14,7 +13,10 @@ from mars.registry import APIRegistry
 ROOT = Path(__file__).resolve().parents[1]
 CARDANO = ROOT / "config" / "cardano.yaml"
 ENV = ["GRIDSCAN_API_KEY", "GRIDSCAN_BASE_URL", "CARDANO_KB_API_KEY", "CARDANO_KB_BASE_URL", "CARDANO_KB_API_ENABLED",
-       "CARDANO_KB_OPENAPI_FILE", "CARDANO_KB_OPENAPI_URL", "MIDNIGHT_API_ENABLED", "MIDNIGHT_BASE_URL", "AGENT_MODEL"]
+       "CARDANO_KB_OPENAPI_FILE", "CARDANO_KB_OPENAPI_URL", "CARDANO_KB_API_KEY_PUBLIC", "CARDANO_KB_API_KEY_FULL",
+       "MIDNIGHT_API_ENABLED", "MIDNIGHT_BASE_URL", "AGENT_MODEL", "BRIDGEBOT_KB_URL", "BRIDGEBOT_KB_API_KEY",
+       "BRIDGEBOT_KB_ENABLED", "BRIDGEBOT_KB_OPENAPI_URL", "BRIDGEBOT_KB_OPENAPI_FILE", "BRIDGEBOT_KB_API_KEY_PUBLIC",
+       "BRIDGEBOT_KB_API_KEY_FULL"]
 
 
 @pytest.fixture(autouse=True)
@@ -79,15 +81,30 @@ apis:
 def test_the_agent_section_keeps_what_it_does_not_set(tmp_path):
     base = AgentConfig(anthropic_api_key="k", model="claude-opus-5-5")
     cfg = load_config(write(tmp_path, "apis: [{id: a, base_url: http://a, openapi: https://a/o.json}]"), base=base)
-    assert cfg.anthropic_api_key == "k" and cfg.model == "claude-opus-5-5" and "Cardano" in cfg.system_prompt
+    assert cfg.anthropic_api_key == "k" and cfg.model == "claude-opus-5-5"
+    assert cfg.system_prompt == "" and cfg.plugins == []            # the generic instructions, nothing Cardano
 
 
 @pytest.mark.parametrize("text, message", [
     ("apis: []", "apis: required"),
     ("agent: {colour: red}\napis: [{id: a, base_url: x, openapi: y}]", "agent.colour: unknown field"),
-    ("agent: {plugins: [x]}\napis: [{id: a, base_url: x, openapi: y}]", "agent.plugins: not available yet (spec 001, step 3)"),
+    ("agent: {routing: {mode: fixed}}\napis: [{id: a, base_url: x, openapi: y}]", "agent.routing: not available yet (spec 001, step 4)"),
+    ("agent: {plugins: [nope]}\napis: [{id: a, base_url: x, openapi: y}]", "agent.plugins: unknown plug-in 'nope'"),
+    ("agent: {plugins: [{cardano: {colour: red}}]}\napis: [{id: a, base_url: x, openapi: y}]",
+     "agent.plugins: cardano: unknown option(s) colour"),
+    ("agent: {plugins: [{cardano: {chain_api: b}}]}\napis: [{id: a, base_url: x, openapi: y}]",
+     "agent.plugins: cardano.chain_api: 'b' is not an API in this file"),
+    ("agent: {instructions: {file: nowhere.md}}\napis: [{id: a, base_url: x, openapi: y}]",
+     "agent.instructions.file: can't read nowhere.md"),
     ("apis: [{id: a, base_url: x, openapi: y, colour: red}]", "apis[0].colour: unknown field"),
-    ("apis: [{id: a, base_url: x, openapi: y, companions: [b]}]", "apis[0].companions: not available yet (spec 001, step 3)"),
+    ("apis: [{id: a, base_url: x, openapi: y, companions: [b]}]", "apis[a].companions: 'b' is not another API"),
+    ("apis: [{id: a, base_url: x, openapi: y, transforms: [unix_times_utc]}]",
+     "apis[a].transforms: unknown transform 'unix_times_utc'"),                  # needs the cardano plug-in
+    ("apis: [{id: a, base_url: x, openapi: y, access: everyone}]", "apis[a].access: unknown policy 'everyone'"),
+    ("apis: [{id: a, base_url: x, openapi: y, auth: {header: K, key_by_tier: {public: p}}}]",
+     "apis[a].auth.key_by_tier: needs an access policy"),
+    ("apis: [{id: a, base_url: x, openapi: y, auth: {header: K, key_by_tier: {admin: p}}}]",
+     "apis[a].auth.key_by_tier.admin: unknown field"),
     ("apis: [{id: a, base_url: x, openapi: y, match: [x]}]", "apis[0].match: not available yet (spec 001, step 4)"),
     ("apis: [{id: Bad-Id, base_url: x, openapi: y}]", "apis[0].id: required"),
     ("apis: [{id: a, openapi: y}]", "apis[a].base_url: required"),
@@ -106,43 +123,49 @@ def test_mistakes_are_refused_by_name(tmp_path, text, message):
     assert message in str(e.value)
 
 
-# --- the shipped Cardano config builds what the environment variables build --------------------------------
+# --- the shipped Cardano config, and the deprecated environment setup ----------------------------------------
 
-COMPARED = [f.name for f in fields(__import__("mars.config", fromlist=["APIRegistration"]).APIRegistration)
-            if f.name not in ("unavailable_reason", "health_url", "health_path", "openapi_file")]
+def test_the_cardano_config_uses_the_plugin_and_per_api_fields(monkeypatch):
+    monkeypatch.setenv("GRIDSCAN_API_KEY", "g")
+    monkeypatch.setenv("BRIDGEBOT_KB_URL", "http://kb")
+    cfg = load_config(CARDANO)
+    assert cfg.plugins == [{"cardano": {"chain_api": "gridscan"}}] and "Cardano blockchain" in cfg.system_prompt
+    regs = {r.api_id: r for r in cfg.api_registrations}
+    assert regs["gridscan"].companions == ["midnight"] and regs["gridscan"].auth_check == "block_latest_api_blocks_latest_get"
+    assert regs["gridscan"].transforms == ["unix_times_utc", "cardano_token_amounts"]
+    assert len(regs["gridscan"].priority_operations) == 17 and len(regs["bridgebot_kb"].priority_operations) == 15
+    assert regs["bridgebot_kb"].access == "workspace_knowledge" and regs["bridgebot_kb"].transforms == ["evidence"]
+    assert "Knowledge Base Retrieval Guidelines" in regs["bridgebot_kb"].instructions
+    assert "no_redeemable_thaws" in regs["midnight"].instructions
 
 
-def _same(a, b):
-    for name in COMPARED:
-        assert getattr(a, name) == getattr(b, name), (a.api_id, name)
-    assert Path(a.openapi_file or ".").resolve() == Path(b.openapi_file or ".").resolve(), a.api_id
-
-
-@pytest.mark.parametrize("env", [
-    {"GRIDSCAN_API_KEY": "g"},
-    {"GRIDSCAN_API_KEY": "g", "CARDANO_KB_BASE_URL": "http://kb:8090", "CARDANO_KB_API_KEY": "k"},
-    {"GRIDSCAN_API_KEY": "g", "CARDANO_KB_BASE_URL": "http://kb", "CARDANO_KB_API_ENABLED": "true",
-     "CARDANO_KB_OPENAPI_URL": "http://kb/openapi.json", "MIDNIGHT_BASE_URL": "http://mn", "GRIDSCAN_BASE_URL": "http://gs"},
-    {"GRIDSCAN_API_KEY": "g", "MIDNIGHT_API_ENABLED": "false", "CARDANO_KB_API_ENABLED": "false"},
+@pytest.mark.parametrize("old, new", [
+    ({"CARDANO_KB_BASE_URL": "http://kb", "CARDANO_KB_API_KEY": "k", "CARDANO_KB_API_KEY_PUBLIC": "p"},
+     {"BRIDGEBOT_KB_URL": "http://kb", "BRIDGEBOT_KB_API_KEY": "k", "BRIDGEBOT_KB_API_KEY_PUBLIC": "p"}),
+    ({"CARDANO_KB_BASE_URL": "http://kb", "CARDANO_KB_API_ENABLED": "true", "MIDNIGHT_API_ENABLED": "false"},
+     {"BRIDGEBOT_KB_URL": "http://kb", "MIDNIGHT_API_ENABLED": "false"}),
+    ({"CARDANO_KB_BASE_URL": "http://kb"},                       # neither switched on nor a key: not loaded, as before
+     {"BRIDGEBOT_KB_URL": "http://kb", "BRIDGEBOT_KB_ENABLED": "false"}),
 ])
-def test_cardano_yaml_matches_the_environment_setup(env, monkeypatch):
-    monkeypatch.chdir(ROOT)                                       # the env setup reads ./specs from here
-    for k, v in env.items():
+def test_without_a_config_file_the_old_variables_still_work(old, new, monkeypatch):
+    from mars.config_file import legacy_config
+    for k, v in old.items():
         monkeypatch.setenv(k, v)
-    legacy = APIRegistry(AgentConfig(gridscan_api_key=env["GRIDSCAN_API_KEY"],
-                                     gridscan_base_url=env.get("GRIDSCAN_BASE_URL", "https://ada.api.gridscan.io")))
-    expected = {r.api_id: r for r in legacy._build_legacy_registrations()}
-    got = {r.api_id: r for r in load_config(CARDANO).api_registrations if r.enabled and not r.unavailable_reason}
-    assert sorted(got) == sorted(expected)
-    for api_id in got:
-        _same(got[api_id], expected[api_id])
+    got = legacy_config(AgentConfig(gridscan_api_key="g")).api_registrations
+    for k in old:
+        monkeypatch.delenv(k)
+    for k, v in {**new, "GRIDSCAN_API_KEY": "g"}.items():
+        monkeypatch.setenv(k, v)
+    want = load_config(CARDANO).api_registrations
+    assert [(r.api_id, r.enabled, r.base_url, r.api_key, r.key_by_tier, r.unavailable_reason) for r in got] == \
+           [(r.api_id, r.enabled, r.base_url, r.api_key, r.key_by_tier, r.unavailable_reason) for r in want]
 
 
 def test_cardano_yaml_reports_why_an_api_is_missing(monkeypatch):
     cfg = load_config(CARDANO)
     why = {r.api_id: r.unavailable_reason for r in cfg.api_registrations}
     assert why == {"gridscan": "not configured: GRIDSCAN_API_KEY not set",
-                   "cardano_kb": "not configured: CARDANO_KB_BASE_URL not set", "midnight": ""}
+                   "bridgebot_kb": "not configured: BRIDGEBOT_KB_URL not set", "midnight": ""}
 
 
 # --- one path ------------------------------------------------------------------------------------------------
@@ -238,7 +261,7 @@ def server(monkeypatch, tmp_path):
         srv._agent.add_api("gridscan", [utxos], gs,
                            name="Gridscan API")
         srv._agent.add_api("midnight", [_tool("midnight", "getThawSchedule", "/thaws/{address}/schedule")], Client())
-        srv._agent.registry._unavailable["cardano_kb"] = {"name": "Cardano Knowledge Base", "reason": "disabled"}
+        srv._agent.registry._unavailable["bridgebot_kb"] = {"name": "Cardano Knowledge Base", "reason": "disabled"}
         yield srv, c, gs
 
 
@@ -247,7 +270,7 @@ def test_status_lists_every_api_without_the_kb(server):
     st = c.get("/api/status").json()
     assert set(st["apis"]) == {"gridscan", "midnight"} and st["tools_total"] == 2
     assert st["apis"]["gridscan"] == {"name": "Gridscan API", "tools": 1, "healthy": True}
-    assert st["unavailable"] == {"cardano_kb": {"name": "Cardano Knowledge Base", "reason": "disabled"}}
+    assert st["unavailable"] == {"bridgebot_kb": {"name": "Cardano Knowledge Base", "reason": "disabled"}}
     health = c.get("/api/health").json()
     assert set(health["apis"]) == {"gridscan", "midnight"} and "v2_mode" not in health
 

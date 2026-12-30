@@ -8,9 +8,10 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from mars import access, identifiers  # noqa: E402
-from mars.context import ConversationContext  # noqa: E402
-from mars.identifiers import bech32_encode, classify, find_identifiers, note  # noqa: E402
+from mars import access  # noqa: E402
+from mars.plugins.cardano import identifiers  # noqa: E402
+from tests.cardano_setup import cardano_context  # noqa: E402
+from mars.plugins.cardano.identifiers import bech32_encode, classify, find_identifiers, note  # noqa: E402
 
 from tests.test_caller_access import BB_KEY, H, WS, callers_file, server, sha  # noqa: E402,F401
 
@@ -98,25 +99,14 @@ class _Client:
         return {"success": value == BLOCK, "status_code": 200 if value == BLOCK else 404, "data": {}}
 
 
-class _Reg:
-    def __init__(self, client):
-        self.client = client
-
-    def get_tools(self, api_id):
-        return [{"name": "tx", "_path": "/api/txs/{hash}", "_method": "GET"},
-                {"name": "block", "_path": "/api/blocks/{hash_or_number}", "_method": "GET"}] if api_id == "gridscan" else []
-
-    def get_client(self, api_id):
-        return self.client
-
-
 def _agent():
     from mars.agent import MarsAgent
-    a = MarsAgent.__new__(MarsAgent)
+    from tests.cardano_setup import cardano_config
+    a = MarsAgent(config=cardano_config(anthropic_api_key="t"))
     a._client = _Client()
-    a._registry = _Reg(a._client)
-    a._v2_mode = True
-    a._context = ConversationContext()
+    a.add_api("gridscan", [{"name": "gridscan_tx", "_path": "/api/txs/{hash}", "_method": "GET"},
+                           {"name": "gridscan_block", "_path": "/api/blocks/{hash_or_number}", "_method": "GET"}],
+              a._client)
     return a
 
 
@@ -143,7 +133,7 @@ def test_a_settled_hash_is_remembered_and_filed_as_what_it_is():
 
 def test_no_lookups_for_a_caller_without_gridscan_or_beyond_the_limit():
     a = _agent()
-    acc = access.Access("app", WS, frozenset({"org_faq"}), "k", frozenset({"cardano_kb"}))
+    acc = access.Access("app", WS, frozenset({"org_faq"}), "k", frozenset({"bridgebot_kb"}))
     token = access.current.set(acc)
     try:
         assert asyncio.run(a.identify(TX))[0].kind == "hash" and not a._client.calls
@@ -160,7 +150,7 @@ def test_a_lookup_failure_never_breaks_the_answer():
     async def boom(tool, args):
         raise RuntimeError("down")
     a._client.call_tool = boom
-    assert asyncio.run(a._identifier_note("s", TX)).count("not looked up") == 1
+    assert asyncio.run(a.plugins[0]._identifier_note("s", TX)).count("not looked up") == 1
 
 
 # --- endpoint -------------------------------------------------------------------------------------

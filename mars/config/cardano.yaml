@@ -1,14 +1,18 @@
-# MARS config: Cardano (spec 001). The same three APIs MARS builds from environment variables when no config
-# file is given. Use it with:  MARS_CONFIG=config/cardano.yaml
+# MARS config: Cardano (spec 001). Use it with:  MARS_CONFIG=config/cardano.yaml
 #
 # Secrets stay in the environment: ${VAR} is replaced from it, ${VAR:-default} falls back to the default.
 # An API whose required variable is missing is skipped and listed under "unavailable" in /api/status.
+# Without MARS_CONFIG, MARS loads this same file with the old variable names (CARDANO_KB_*), deprecated.
 
 agent:
   name: Cardano assistant
   model: ${AGENT_MODEL:-claude-sonnet-5-5}
   max_tool_rounds: 10
-  # instructions: not set, so MARS keeps its built-in Cardano instructions (until step 3 adds plug-ins).
+  instructions: {file: cardano/instructions.md}
+  # Cardano identifiers (checks, memory, the hash lookup, the never-used-address rule) and the
+  # unix_times_utc / cardano_token_amounts transforms. chain_api: the API with GridScan's endpoints.
+  plugins:
+    - cardano: {chain_api: gridscan}
 
 apis:
   # Live Cardano chain data. Needs GRIDSCAN_API_KEY.
@@ -23,23 +27,44 @@ apis:
     auth: {header: x-project-id, key: "${GRIDSCAN_API_KEY}"}
     operations:
       exclude: [public_signup_api_signup_post]     # a write endpoint
+    # Offered when several APIs are in play; the rest load on request (load_more_tools).
+    priority_operations: [account_summary_api_accounts__stake_address__get,
+      account_rewards_api_accounts__stake_address__rewards_get, account_delegations_api_accounts__stake_address__delegations_get,
+      address_summary_api_addresses__address__get, address_transactions_api_addresses__address__transactions_get,
+      address_utxos_api_addresses__address__utxos_get, tx_info_api_txs__hash__get, tx_utxos_api_txs__hash__utxos_get,
+      block_latest_api_blocks_latest_get, epochs_latest_api_epochs_latest_get, block_by_id_api_blocks__hash_or_number__get,
+      epoch_by_number_api_epochs__number__get, pool_info_api_pools__pool_id__get,
+      drep_detail_api_governance_dreps__drep_id__get, list_proposals_api_governance_proposals_get,
+      asset_summary_api_assets__asset__get, network_info_api_network_get]
+    companions: [midnight]                          # the redemption schedule comes with chain data
+    transforms: [unix_times_utc, cardano_token_amounts]
     rate_limit_per_minute: 50
     timeout: 30
+    health:
+      url: https://ada.api.gridscan.io/api/openapi.json
+      auth_check: block_latest_api_blocks_latest_get   # small, needs the key; nothing is returned to the caller
 
-  # The knowledge base (bridgebot-kb-api). Loaded when CARDANO_KB_BASE_URL is set; switch it off with
-  # CARDANO_KB_API_ENABLED=false. With per-caller keys (AGENT_CALLERS_FILE) the key comes from the caller's tier.
-  - id: cardano_kb
+  # The knowledge base (bridgebot-kb-api). Loaded when BRIDGEBOT_KB_URL is set; switch it off with
+  # BRIDGEBOT_KB_ENABLED=false. With per-caller keys (AGENT_CALLERS_FILE) each caller gets the key for its
+  # tier and only its workspace and knowledge classes (the workspace_knowledge policy).
+  - id: bridgebot_kb
     name: Cardano Knowledge Base
     description: >-
       Cardano technical documentation, Cardano Improvement Proposals (CIPs), protocol specifications, developer
       guides, staking explanations, governance documentation, eUTXO model, smart contracts, Plutus, and Cardano
       ecosystem knowledge. Use for technical explanations, 'how does X work', 'what is Y', or CIP references.
-    enabled: ${CARDANO_KB_API_ENABLED:-true}
-    base_url: ${CARDANO_KB_BASE_URL}
+    enabled: ${BRIDGEBOT_KB_ENABLED:-true}
+    base_url: ${BRIDGEBOT_KB_URL}
     openapi:
-      url: ${CARDANO_KB_OPENAPI_URL:-}
-      file: ${CARDANO_KB_OPENAPI_FILE:-../specs/cardano-kb-openapi.json}
-    auth: {header: X-API-Key, key: "${CARDANO_KB_API_KEY:-}"}
+      url: ${BRIDGEBOT_KB_OPENAPI_URL:-}
+      file: ${BRIDGEBOT_KB_OPENAPI_FILE:-../specs/bridgebot-kb-openapi.json}
+    auth:
+      header: X-API-Key
+      key: "${BRIDGEBOT_KB_API_KEY:-}"
+      key_by_tier:                                  # kb.read only / kb.read + kb.internal + kb.restricted
+        public: "${BRIDGEBOT_KB_API_KEY_PUBLIC:-}"
+        full: "${BRIDGEBOT_KB_API_KEY_FULL:-}"
+    access: workspace_knowledge
     operations:
       allow: [search, searchHybrid, searchBm25, searchSemantic, searchExact, searchPhrase, searchCode, searchBatch,
               getCip, getEntry, getChunk, listEntryParts, reconstructEntry, batchGetEntries, batchGetChunks,
@@ -47,7 +72,12 @@ apis:
               getEntryProvenance, getChunkProvenance, listSources, getSource, listCategories, listTags,
               listSearchMethods, getCapabilities, getFreshness, listVectorSpaces, getLogicalSchema]
       exclude: [searchByVector, exportEntries, metrics]
-    health: {path: /v1/health}
+    priority_operations: [searchHybrid, searchBm25, searchSemantic, search, getCip, getEntry, getChunk, listEntries,
+                          listFaqs, similarChunks, relatedEntries, getEntryProvenance, listCategories,
+                          listSearchMethods, getFreshness]
+    transforms: [evidence]                          # knowledge entries are kept with their sources
+    instructions: {file: cardano/bridgebot_kb.md}
+    health: {path: /v1/health, auth_check: getCapabilities}
 
   # Midnight Glacier Drop redemption (thaw) schedule. Public, no key; switch it off with MIDNIGHT_API_ENABLED=false.
   - id: midnight
@@ -70,6 +100,7 @@ apis:
       user-agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
     operations:
       allow: [getThawSchedule]
+    instructions: {file: cardano/midnight.md}
     rate_limit_per_minute: 30
     timeout: 15
     health: {url: "${MIDNIGHT_BASE_URL:-https://mainnet.prod.gd.midnighttge.io}"}

@@ -27,11 +27,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from mars.config import (
-    AgentConfig,
-    default_gridscan_registration,
-    default_cardano_kb_registration,
-)
+from mars.config import AgentConfig
+from tests.cardano_setup import default_gridscan_registration, default_bridgebot_kb_registration
 from mars.registry import APIRegistry
 
 # Environment
@@ -55,7 +52,7 @@ async def _create_kb_registry(api_key: str | None = None):
     gs = default_gridscan_registration()
     gs.api_key = GS_KEY or "placeholder"
 
-    kb = default_cardano_kb_registration()
+    kb = default_bridgebot_kb_registration()
     kb.api_key = api_key or KB_KEY
     kb.base_url = KB_URL
 
@@ -70,7 +67,7 @@ async def _create_kb_registry(api_key: str | None = None):
 
 def _get_tool(registry, operation_id: str):
     """Get a KB tool by operation ID."""
-    tools = registry.get_tools("cardano_kb")
+    tools = registry.get_tools("bridgebot_kb")
     return next(t for t in tools if t["_operation_id"] == operation_id)
 
 
@@ -83,21 +80,21 @@ class TestKBConnectivity:
     @pytest.mark.asyncio
     async def test_health_endpoint(self):
         registry = await _create_kb_registry()
-        health = await registry.health_check("cardano_kb")
+        health = await registry.health_check("bridgebot_kb")
         assert health["status"] == "ok", f"KB unhealthy: {health}"
         await registry.close()
 
     @pytest.mark.asyncio
     async def test_tool_count_is_32(self):
         registry = await _create_kb_registry()
-        tools = registry.get_tools("cardano_kb")
+        tools = registry.get_tools("bridgebot_kb")
         assert len(tools) == 32, f"Expected 32 KB tools, got {len(tools)}"
         await registry.close()
 
     @pytest.mark.asyncio
     async def test_auth_header_sent(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         assert client.auth_header_name == "X-API-Key"
         assert client.api_key == KB_KEY
         await registry.close()
@@ -114,7 +111,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_search_general(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "search")
         result = await client.call_tool(tool, {"query": "staking rewards", "limit": 3})
         assert result["success"], f"search failed: {result}"
@@ -124,7 +121,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_searchHybrid(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchHybrid")
         result = await client.call_tool(tool, {"query": "how does staking work", "limit": 5})
         assert result["success"]
@@ -137,7 +134,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_searchBm25(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchBm25")
         result = await client.call_tool(tool, {"query": "Ouroboros Praos", "limit": 3})
         assert result["success"]
@@ -146,7 +143,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_searchSemantic(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchSemantic")
         result = await client.call_tool(tool, {"query": "proof of stake consensus", "limit": 3})
         assert result["success"]
@@ -155,7 +152,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_searchExact(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchExact")
         result = await client.call_tool(tool, {"query": "eUTXO", "limit": 3})
         assert result["success"]
@@ -164,7 +161,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_searchPhrase(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchPhrase")
         result = await client.call_tool(tool, {"query": "Cardano Improvement Proposal", "limit": 3})
         assert result["success"]
@@ -173,7 +170,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_searchCode(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchCode")
         result = await client.call_tool(tool, {"query": "plutus validator", "limit": 3})
         assert result["success"]
@@ -182,7 +179,7 @@ class TestKBSearchOperations:
     @pytest.mark.asyncio
     async def test_searchBatch(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchBatch")
         result = await client.call_tool(tool, {
             "searches": [
@@ -207,7 +204,7 @@ class TestKBDirectAccess:
     @pytest.mark.asyncio
     async def test_getCip(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "getCip")
         result = await client.call_tool(tool, {"number": 30})  # the KB holds a subset of CIPs; 1694 isn't in it
         assert result["success"], f"getCip failed: {result}"
@@ -217,7 +214,7 @@ class TestKBDirectAccess:
     async def test_getEntry_from_search(self):
         """Search first, then retrieve the full entry."""
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         # Find an entry
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "staking", "limit": 1})
@@ -235,7 +232,7 @@ class TestKBDirectAccess:
     async def test_getChunk_from_search(self):
         """Search first, then retrieve a specific chunk."""
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "delegation", "limit": 1})
         assert search_result["success"]
@@ -252,7 +249,7 @@ class TestKBDirectAccess:
     async def test_listEntryParts(self):
         """List the parts/sections of an entry."""
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         # Get an entry first
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "governance", "limit": 1})
@@ -271,7 +268,7 @@ class TestKBDirectAccess:
     async def test_reconstructEntry(self):
         """Rebuild a complete document from parts."""
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "CIP", "limit": 1})
         assert search_result["success"]
@@ -294,7 +291,7 @@ class TestKBBatchOperations:
     @pytest.mark.asyncio
     async def test_batchGetEntries(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         # Find entries first
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "Cardano", "limit": 3})
@@ -309,7 +306,7 @@ class TestKBBatchOperations:
     @pytest.mark.asyncio
     async def test_batchGetChunks(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "staking", "limit": 3})
         assert search_result["success"]
@@ -332,7 +329,7 @@ class TestKBStructuredBrowsing:
     @pytest.mark.asyncio
     async def test_listEntries_basic(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listEntries")
         result = await client.call_tool(tool, {"limit": 5})
         assert result["success"]
@@ -344,7 +341,7 @@ class TestKBStructuredBrowsing:
     @pytest.mark.asyncio
     async def test_listEntries_category_filter(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         # First discover what categories exist
         cat_tool = _get_tool(registry, "listCategories")
         cat_result = await client.call_tool(cat_tool, {})
@@ -363,7 +360,7 @@ class TestKBStructuredBrowsing:
     @pytest.mark.asyncio
     async def test_listEntries_pagination(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listEntries")
         # Page 1
         r1 = await client.call_tool(tool, {"limit": 2, "sort": "created_at", "order": "desc"})
@@ -383,7 +380,7 @@ class TestKBStructuredBrowsing:
     @pytest.mark.asyncio
     async def test_listEntries_title_contains(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listEntries")
         result = await client.call_tool(tool, {"title_contains": "CIP", "limit": 5})
         assert result["success"]
@@ -392,7 +389,7 @@ class TestKBStructuredBrowsing:
     @pytest.mark.asyncio
     async def test_listChunks_basic(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listChunks")
         result = await client.call_tool(tool, {"limit": 5})
         assert result["success"]
@@ -402,7 +399,7 @@ class TestKBStructuredBrowsing:
     @pytest.mark.asyncio
     async def test_listFaqs(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listFaqs")
         result = await client.call_tool(tool, {"limit": 10})
         assert result["success"]
@@ -412,7 +409,7 @@ class TestKBStructuredBrowsing:
     async def test_listTechnicalNotes_with_read_scope(self):
         """With kb.read, listTechnicalNotes should return successfully (may be empty)."""
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listTechnicalNotes")
         result = await client.call_tool(tool, {"limit": 5})
         assert result["success"]
@@ -432,7 +429,7 @@ class TestKBInternalScope:
     async def test_listTechnicalNotes_with_internal_scope(self):
         """With kb.internal scope, listTechnicalNotes should return data."""
         registry = await _create_kb_registry(api_key=KB_INTERNAL_KEY)
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listTechnicalNotes")
         result = await client.call_tool(tool, {"limit": 5})
         assert result["success"]
@@ -449,7 +446,7 @@ class TestKBSimilarity:
     @pytest.mark.asyncio
     async def test_similarChunks(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         # Find a chunk first
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "staking", "limit": 1})
@@ -464,7 +461,7 @@ class TestKBSimilarity:
     @pytest.mark.asyncio
     async def test_relatedEntries(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "governance", "limit": 1})
         assert search_result["success"]
@@ -485,7 +482,7 @@ class TestKBProvenance:
     @pytest.mark.asyncio
     async def test_getEntryProvenance(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "CIP", "limit": 1})
         assert search_result["success"]
@@ -499,7 +496,7 @@ class TestKBProvenance:
     @pytest.mark.asyncio
     async def test_getChunkProvenance(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         search_tool = _get_tool(registry, "searchHybrid")
         search_result = await client.call_tool(search_tool, {"query": "delegation", "limit": 1})
         assert search_result["success"]
@@ -520,7 +517,7 @@ class TestKBSources:
     @pytest.mark.asyncio
     async def test_listSources(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listSources")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -529,7 +526,7 @@ class TestKBSources:
     @pytest.mark.asyncio
     async def test_getSource_from_list(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         list_tool = _get_tool(registry, "listSources")
         list_result = await client.call_tool(list_tool, {})
         if list_result["success"]:
@@ -554,7 +551,7 @@ class TestKBDiscovery:
     @pytest.mark.asyncio
     async def test_listCategories(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listCategories")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -563,7 +560,7 @@ class TestKBDiscovery:
     @pytest.mark.asyncio
     async def test_listTags(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listTags")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -572,7 +569,7 @@ class TestKBDiscovery:
     @pytest.mark.asyncio
     async def test_listSearchMethods(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listSearchMethods")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -581,7 +578,7 @@ class TestKBDiscovery:
     @pytest.mark.asyncio
     async def test_getCapabilities(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "getCapabilities")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -590,7 +587,7 @@ class TestKBDiscovery:
     @pytest.mark.asyncio
     async def test_getFreshness(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "getFreshness")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -599,7 +596,7 @@ class TestKBDiscovery:
     @pytest.mark.asyncio
     async def test_listVectorSpaces(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listVectorSpaces")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -608,7 +605,7 @@ class TestKBDiscovery:
     @pytest.mark.asyncio
     async def test_getLogicalSchema(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "getLogicalSchema")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -624,7 +621,7 @@ class TestKBFreshness:
     @pytest.mark.asyncio
     async def test_getFreshness_response_structure(self):
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "getFreshness")
         result = await client.call_tool(tool, {})
         assert result["success"]
@@ -644,7 +641,7 @@ class TestKBPermissions:
     async def test_invalid_key_returns_401(self):
         """An invalid API key should return 401, not crash."""
         registry = await _create_kb_registry(api_key="invalid_key_12345")
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "searchHybrid")
         result = await client.call_tool(tool, {"query": "test", "limit": 1})
         # Should fail with 401 or 403
@@ -656,7 +653,7 @@ class TestKBPermissions:
     async def test_listTechnicalNotes_scope_enforcement(self):
         """With kb.read key, listTechnicalNotes returns empty, not an error."""
         registry = await _create_kb_registry()
-        client = registry.get_client("cardano_kb")
+        client = registry.get_client("bridgebot_kb")
         tool = _get_tool(registry, "listTechnicalNotes")
         result = await client.call_tool(tool, {"limit": 5})
         # Should succeed (200) but may return empty data

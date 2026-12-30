@@ -10,7 +10,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mars.agent import MarsAgent  # noqa: E402
-from mars.config import SYSTEM_PROMPT  # noqa: E402
+from tests.cardano_setup import SYSTEM_PROMPT  # noqa: E402
+from mars.plugins.cardano import transforms  # noqa: E402
 
 TXS = [{"tx_hash": "c1df20f8e4bd65e8c6e47cc7255b08a71c7555aeb5b71403a0c5284c98a1f6a0", "block_time": 1787597825,
         "block_height": 12345678},
@@ -34,14 +35,14 @@ def _agent(data):
 
 
 def test_block_times_get_utc_dates():
-    out = MarsAgent._with_utc_times(TXS)
+    out = transforms.with_utc_times(TXS)
     assert out[0]["block_time_utc"] == "2026-08-24 18:57:05 UTC"
     assert out[1]["block_time_utc"] == "2025-08-21 19:44:33 UTC"  # numeric strings too
     assert "block_height_utc" not in out[0]
 
 
 def test_only_time_fields_holding_unix_seconds():
-    out = MarsAgent._with_utc_times({"epochs": [EPOCH]})["epochs"][0]
+    out = transforms.with_utc_times({"epochs": [EPOCH]})["epochs"][0]
     assert out["start_time_utc"] == "2026-08-17 20:53:20 UTC" and out["end_time_utc"] == "2026-08-22 20:53:20 UTC"
     assert out["time_utc"] == out["start_time_utc"]
     for key in ("first_block_time_utc", "fees_utc", "active_stake_utc", "slot_time_utc"):

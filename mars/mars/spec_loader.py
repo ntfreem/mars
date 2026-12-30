@@ -218,7 +218,7 @@ def build_tool_definitions(
         excluded_operations: operation IDs to skip
         approved_operations: if set, only these operation IDs are included
         included_tags: if set, only ops with matching tags are included
-        namespace: prefix for tool names (e.g. "gridscan" or "cardano_kb")
+        namespace: prefix for tool names: the API's id (e.g. "gridscan")
         api_id: identifier for the API this tool belongs to
         resolve_references: if True, resolve $ref pointers before processing
     """

@@ -12,7 +12,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mars import access  # noqa: E402
 from mars.api_client import ApiClient  # noqa: E402
-from mars.config import AgentConfig, MIDNIGHT_INSTRUCTIONS, default_midnight_registration  # noqa: E402
+from mars.config import AgentConfig  # noqa: E402
+from tests.cardano_setup import MIDNIGHT_INSTRUCTIONS, default_midnight_registration  # noqa: E402
 from mars.registry import APIRegistry  # noqa: E402
 from mars.spec_loader import build_tool_definitions, load_openapi_spec_file, resolve_refs  # noqa: E402
 
@@ -72,23 +73,33 @@ def test_no_thaws_comes_back_as_the_apis_own_answer():
 
 
 def test_the_registry_loads_midnight_unless_switched_off(monkeypatch):
+    from mars.config_file import legacy_config
+
+    def loads():
+        return [r.api_id for r in legacy_config(AgentConfig(anthropic_api_key="x")).api_registrations
+                if r.enabled and not r.unavailable_reason]
     monkeypatch.delenv("MIDNIGHT_API_ENABLED", raising=False)
-    regs = APIRegistry(AgentConfig(anthropic_api_key="x"))._build_legacy_registrations()
-    assert "midnight" in [r.api_id for r in regs]
+    assert "midnight" in loads()
     monkeypatch.setenv("MIDNIGHT_API_ENABLED", "false")
-    regs = APIRegistry(AgentConfig(anthropic_api_key="x"))._build_legacy_registrations()
-    assert "midnight" not in [r.api_id for r in regs]
+    assert "midnight" not in loads()
 
 
 def test_callers_may_be_limited_to_or_from_midnight(tmp_path):
+    access.configure(["gridscan", "bridgebot_kb", "midnight"], ["bridgebot_kb"])
     p = tmp_path / "c.json"
     p.write_text(json.dumps([{"caller_id": "app", "key_sha256": sha("k"), "data_classes": ["org_faq"],
-                              "workspaces": [WS], "apis": ["gridscan", "cardano_kb"]}]))
+                              "workspaces": [WS], "apis": ["gridscan", "bridgebot_kb"]}]))
     try:
         assert "midnight" not in access.load_callers(str(p))["app"].apis
     finally:
         access._callers = {}
-    assert "midnight" in access.KNOWN_APIS
+    p.write_text(json.dumps([{"caller_id": "app", "key_sha256": sha("k"), "data_classes": ["org_faq"],
+                              "workspaces": [WS]}]))
+    try:
+        assert "midnight" in access.load_callers(str(p))["app"].apis       # no "apis": every configured API
+    finally:
+        access._callers = {}
+        access.configure([], [])
 
 
 # --- direct tool calls --------------------------------------------------------------------------
@@ -123,7 +134,7 @@ def test_direct_calls_are_refused_outside_their_limits(server, monkeypatch):
     url = "/api/tools/{}/call"
     assert c.post(url.format("midnight_getThawSchedule"), json={"arguments": {"address": ADDR}},
                   headers={"X-API-Key": "wrong"}).status_code == 401
-    assert c.post(url.format("cardano_kb_searchHybrid"), json={"arguments": {"query": "x"}}, headers=H(ZD_KEY)).status_code == 403
+    assert c.post(url.format("bridgebot_kb_searchHybrid"), json={"arguments": {"query": "x"}}, headers=H(ZD_KEY)).status_code == 403
     assert c.post(url.format("no_such_tool"), json={}, headers=H(BB_KEY)).status_code == 404
     assert c.post(url.format("midnight_getThawSchedule"), json={"arguments": {"address": ADDR, "x": 1}},
                   headers=H(BB_KEY)).status_code == 422
@@ -135,33 +146,27 @@ def test_a_caller_without_midnight_cannot_call_it(server, monkeypatch):
     seen = _with_tools(srv, monkeypatch)
     bb = access._callers["bridgebot"]
     monkeypatch.setitem(access._callers, "bridgebot", access.Caller(bb.caller_id, bb.key_sha256, bb.data_classes,
-                                                                     bb.workspaces, frozenset({"gridscan", "cardano_kb"})))
+                                                                     bb.workspaces, frozenset({"gridscan", "bridgebot_kb"})))
     r = c.post("/api/tools/midnight_getThawSchedule/call", json={"arguments": {"address": ADDR}}, headers=H(BB_KEY))
     assert r.status_code == 403 and not seen
 
 
 # --- chat ---------------------------------------------------------------------------------------
 
-class _Reg:
-    def __init__(self, loaded):
-        self.loaded = loaded
-
-    def get_tools(self, api_id):
-        return [{"name": f"{api_id}_x"}] if api_id in self.loaded else []
-
-
-def _agent(loaded=("gridscan", "cardano_kb", "midnight")):
+def _agent(loaded=("gridscan", "bridgebot_kb", "midnight")):
     from mars.agent import MarsAgent
-    a = MarsAgent.__new__(MarsAgent)
-    a._registry = _Reg(loaded)
+    from tests.cardano_setup import cardano_config
+    a = MarsAgent(config=cardano_config(anthropic_api_key="t"))
+    for api_id in loaded:
+        a.add_api(api_id, [{"name": f"{api_id}_x"}], object())
     return a
 
 
 def test_gridscan_brings_the_redemption_schedule_along():
     a = _agent()
     assert a._with_companion_apis({"gridscan"}, None) == {"gridscan", "midnight"}
-    assert a._with_companion_apis({"cardano_kb"}, None) == {"cardano_kb"}
-    acc = access.Access("bridgebot", WS, frozenset({"org_faq"}), "k", frozenset({"gridscan", "cardano_kb"}))
+    assert a._with_companion_apis({"bridgebot_kb"}, None) == {"bridgebot_kb"}
+    acc = access.Access("bridgebot", WS, frozenset({"org_faq"}), "public", frozenset({"gridscan", "bridgebot_kb"}))
     assert a._with_companion_apis({"gridscan"}, acc) == {"gridscan"}          # the caller may not use it
     assert _agent(("gridscan",))._with_companion_apis({"gridscan"}, None) == {"gridscan"}   # not loaded
 

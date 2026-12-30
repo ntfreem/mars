@@ -4,9 +4,8 @@ Main agent orchestrator.
 Ties together the AI model, tool definitions, API client,
 and conversation context into a single chat() interface.
 
-V2: intelligent dual-API retrieval across Gridscan (blockchain data)
-and Cardano KB (technical knowledge), with dynamic cross-API context
-engineering and evidence-based combined responses.
+Any number of APIs come from the config; what is specific to a domain (Cardano identifiers, result
+transforms) comes from plug-ins (mars.plugins).
 
 Supports two LLM backends:
   1. Emergent universal key (EMERGENT_LLM_KEY) — via litellm proxy
@@ -24,20 +23,12 @@ import contextvars
 
 import litellm
 
-from mars.config import (
-    AgentConfig,
-    CARDANO_KB_INSTRUCTIONS,
-    MIDNIGHT_INSTRUCTIONS,
-    ROUTING_PREAMBLE,
-    GRIDSCAN_PRIORITY_OPERATIONS,
-    KB_PRIORITY_OPERATIONS,
-)
+from mars.config import AgentConfig, DEFAULT_INSTRUCTIONS, ROUTING_PREAMBLE
 from mars import access
-from mars.spec_loader import load_openapi_spec, build_tool_definitions
-from mars.api_client import ApiClient
+from mars.config_file import legacy_config
+from mars.plugins import load_plugins
 from mars.registry import APIRegistry
 from mars.context import ConversationContext, SessionMemory
-from mars import identifiers
 
 logger = logging.getLogger("mars")
 
@@ -54,13 +45,8 @@ _FOLLOW_UP_PATTERNS = re.compile(
 
 # A tool the agent handles itself: in combined (priority-subset) mode it loads an API's full tool set.
 LOAD_MORE_TOOLS = "load_more_tools"
-# The two APIs routing chooses between. Midnight's redemption schedule is on-chain-adjacent data, so it
-# comes with Gridscan whenever Gridscan is offered (and the caller may use it).
-CORE_APIS = frozenset({"gridscan", "cardano_kb"})
-# Transaction and block hashes look the same (64 hex), so a pasted one is looked up to see which it is:
-# GridScan's transaction endpoint first, then its block endpoint. At most this many per message.
-HASH_PROBES = (("tx_hash", "/api/txs/{hash}"), ("block_hash", "/api/blocks/{hash_or_number}"))
-MAX_HASH_PROBES = 3
+# The two APIs today's routing chooses between (replaced by routing across any APIs in step 4).
+CORE_APIS = frozenset({"gridscan", "bridgebot_kb"})
 
 
 def _load_more_tools_def(api_ids) -> dict:
@@ -77,28 +63,6 @@ def _load_more_tools_def(api_ids) -> dict:
             },
         },
     }
-
-
-NO_HISTORY_MESSAGE = (
-    "This is a valid Cardano {label}, but it has no transactions on chain yet: GridScan has no record of it "
-    "because it has never been used. Tell the user plainly that it has no transaction history (nothing received, "
-    "no balance); this is not an error, so don't mention HTTP codes. If they asked about the Midnight Glacier Drop "
-    "or NIGHT redemption, still check its redemption (thaw) schedule with midnight_getThawSchedule: that doesn't "
-    "depend on on-chain history.")
-
-
-def _unused_identifier(arguments: dict) -> dict | None:
-    """The answer for a GridScan 404 on a valid address or stake address: it has never been used."""
-    for name in ("address", "stake_address"):
-        value = arguments.get(name) if isinstance(arguments, dict) else None
-        if not isinstance(value, str):
-            continue
-        ident = identifiers.classify(value)
-        if ident.valid and ident.kind in ("payment_address", "stake_address", "byron_address"):
-            return {"no_history": True, name: value, "transactions": 0,
-                    "message": NO_HISTORY_MESSAGE.format(
-                        label=ident.label.removeprefix("a ").removeprefix("Cardano ").split(",")[0])}
-    return None
 
 
 def _is_follow_up(message: str) -> bool:
@@ -170,16 +134,11 @@ def collect_evidence(out: list, payload: Any) -> None:
 
 class MarsAgent:
     """
-    Cardano intelligence agent backed by Gridscan API and Cardano Knowledge Base.
-
-    V2: intelligently selects which API(s) to consult, supports dynamic
-    cross-API retrieval, and combines blockchain data with technical knowledge.
+    An agent that answers questions from any set of APIs: it chooses which of them each question needs,
+    calls them and answers from their responses.
 
     Usage:
-        agent = MarsAgent(
-            anthropic_api_key="sk-...",       # OR set ANTHROPIC_API_KEY env
-            gridscan_api_key="your-key",      # OR set GRIDSCAN_API_KEY env
-        )
+        agent = MarsAgent(config=load_config("config/cardano.yaml"))   # mars.config_file
         await agent.initialize()
         result = await agent.chat("session-1", "Show me the latest block")
         print(result["reply"])
@@ -204,15 +163,25 @@ class MarsAgent:
         if not self.config.gridscan_api_key:
             self.config.gridscan_api_key = os.environ.get("GRIDSCAN_API_KEY", "")
 
+        if not self.config.api_registrations:
+            logger.warning("No APIs configured: using config/cardano.yaml with the old environment variables. "
+                           "This fallback is deprecated; set MARS_CONFIG to a config file.")
+            self.config = legacy_config(self.config)
+
         self._emergent_key = emergent_llm_key or os.environ.get("EMERGENT_LLM_KEY", "")
         self._use_emergent = bool(self._emergent_key) and not self.config.anthropic_api_key
 
         # Every API, one or many, is loaded and called through the registry (spec 001: no V1/V2 split).
         self._registry = APIRegistry(self.config)
+        self.plugins = load_plugins(self.config.plugins)
+        for plugin in self.plugins:
+            plugin.attach(self)
+        self._transforms = {name: fn for p in self.plugins for name, fn in p.transforms.items()}
         self._context = ConversationContext(
             max_messages=self.config.max_context_messages,
             session_ttl_seconds=self.config.session_ttl_seconds,
             max_sessions=self.config.max_sessions,
+            plugins=self.plugins,
         )
         self._tools: list[dict] = []
         self._tools_openai_format: list[dict] = []
@@ -246,15 +215,16 @@ class MarsAgent:
         self._tool_map = {t["name"]: t for t in self._tools}
         self._rebuild_tool_formats(self._tools)
 
-    def add_api(self, api_id: str, tools: list[dict], client, name: str = "") -> None:
+    def add_api(self, api_id: str, tools: list[dict], client, name: str = "", **fields) -> None:
         """Add an API from ready-made tool definitions and a client (anything with ``call_tool``), without
-        an OpenAPI description: for embedding MARS with your own client, and for tests."""
-        self._registry.add_api(api_id, tools, client, name)
+        an OpenAPI description: for embedding MARS with your own client, and for tests. Settings come from
+        the configured API with this id, if any, plus ``fields`` (APIRegistration fields)."""
+        self._registry.add_api(api_id, tools, client, name, **fields)
         self._sync_tools()
         self._initialized = True
 
     def _core_loaded(self) -> set[str]:
-        """The main Cardano APIs (gridscan, cardano_kb) that loaded tools."""
+        """The two APIs today's routing chooses between, of those that loaded tools (step 4 generalises this)."""
         return set(self._registry.loaded_api_ids()) & CORE_APIS
 
     def _multi_core(self) -> bool:
@@ -282,20 +252,20 @@ class MarsAgent:
 
     def _build_system_prompt(self, session_id: str, selected_apis: set[str] | None = None,
                             priority_mode: bool = False) -> str:
-        base = self.config.system_prompt
+        base = self.config.system_prompt or DEFAULT_INSTRUCTIONS
         # The routing preamble only when both main APIs are loaded; each API's instructions whenever it is in play.
-        preamble = ROUTING_PREAMBLE if self._multi_core() else ""
-        if selected_apis and "cardano_kb" in selected_apis:
-            preamble += CARDANO_KB_INSTRUCTIONS
-        if selected_apis and "midnight" in selected_apis:
-            preamble += MIDNIGHT_INSTRUCTIONS
-        if preamble:
-            base = preamble + "\n\n" + base
+        parts = [ROUTING_PREAMBLE] if self._multi_core() else []
+        for api_id in self._registry.api_ids:
+            reg = self._registry.registration(api_id)
+            if selected_apis and api_id in selected_apis and reg and reg.instructions:
+                parts.append(reg.instructions)
+        if parts:
+            base = "\n\n".join(p.strip() for p in parts) + "\n\n" + base
         # Tool hierarchy note: when using priority subset, tell the model more are available
         if priority_mode:
             base += (
                 "\n\nNOTE: You are currently seeing a focused subset of the most commonly needed tools "
-                f"from both Gridscan and the Cardano Knowledge Base. If the operation you need is not in "
+                f"of each API in play. If the operation you need is not in "
                 f"the list, call {LOAD_MORE_TOOLS} with the API's id first; its full tool set is then "
                 f"available. Never call a tool that is not in your list."
             )
@@ -382,12 +352,12 @@ Reply with ONLY the category name, nothing else."""
             if memory.tx_hashes or memory.stake_addresses or memory.pool_ids or memory.block_hashes:
                 apis_in_session.add("gridscan")
             if memory.kb_entry_ids or memory.kb_chunk_ids or memory.kb_concepts:
-                apis_in_session.add("cardano_kb")
+                apis_in_session.add("bridgebot_kb")
             if apis_in_session:
                 ctx_parts = []
                 if "gridscan" in apis_in_session:
                     ctx_parts.append("Previous conversation involved blockchain data lookups.")
-                if "cardano_kb" in apis_in_session:
+                if "bridgebot_kb" in apis_in_session:
                     ctx_parts.append("Previous conversation involved knowledge base queries.")
                 session_ctx = "Session context: " + " ".join(ctx_parts)
 
@@ -425,7 +395,7 @@ Reply with ONLY the category name, nothing else."""
 
             mapping = {
                 "GRIDSCAN_ONLY": "gridscan",
-                "KB_ONLY": "cardano_kb",
+                "KB_ONLY": "bridgebot_kb",
                 "BOTH": "both",
                 "NONE": "none",
             }
@@ -455,8 +425,8 @@ Reply with ONLY the category name, nothing else."""
 
         # Tier 0: Config-forced modes (only ever naming APIs that loaded)
         routing_mode = self.config.routing_mode
-        forced = {"gridscan_only": {"gridscan"}, "cardano_kb_only": {"cardano_kb"},
-                  "both": {"gridscan", "cardano_kb"}}.get(routing_mode)
+        forced = {"gridscan_only": {"gridscan"}, "bridgebot_kb_only": {"bridgebot_kb"},
+                  "both": {"gridscan", "bridgebot_kb"}}.get(routing_mode)
         if forced is not None:
             return (forced & available) or available
 
@@ -470,7 +440,7 @@ Reply with ONLY the category name, nothing else."""
         both_match = bool(self._BOTH_DETERMINISTIC.search(msg))
         if both_match:
             logger.info(f"Routing (deterministic): BOTH — '{msg[:60]}'")
-            return {"gridscan", "cardano_kb"}
+            return {"gridscan", "bridgebot_kb"}
 
         gs_spans = [m.span() for m in self._GRIDSCAN_DETERMINISTIC.finditer(msg)]
         gs_match = bool(gs_spans)
@@ -488,7 +458,7 @@ Reply with ONLY the category name, nothing else."""
         # is live data); only a strong KB pattern routes to the KB deterministically.
         if kb_strong and not gs_match:
             logger.info(f"Routing (deterministic): KB — '{msg[:60]}'")
-            return {"cardano_kb"}
+            return {"bridgebot_kb"}
 
         # Both deterministic patterns matched — still ambiguous, fall through to LLM
         # Neither matched — also ambiguous, fall through to LLM
@@ -499,28 +469,39 @@ Reply with ONLY the category name, nothing else."""
             last_api = memory.last_api_consulted
             if last_api:
                 logger.info(f"Routing (follow-up): {last_api} — '{msg[:60]}'")
-                return {last_api} if last_api != "both" else {"gridscan", "cardano_kb"}
+                return {last_api} if last_api != "both" else {"gridscan", "bridgebot_kb"}
 
         # Tier 2: LLM-guided classification for ambiguous queries
         classification = await self._classify_with_llm(msg, session_id)
 
         if classification == "gridscan":
             return {"gridscan"}
-        elif classification == "cardano_kb":
-            return {"cardano_kb"}
+        elif classification == "bridgebot_kb":
+            return {"bridgebot_kb"}
         elif classification == "none":
             # No retrieval needed — present both so the model can decide at tool-call time
-            return {"gridscan", "cardano_kb"}
+            return {"gridscan", "bridgebot_kb"}
         else:  # "both" or any fallback
-            return {"gridscan", "cardano_kb"}
+            return {"gridscan", "bridgebot_kb"}
 
     def _with_companion_apis(self, selected: set[str], acc) -> set[str]:
-        """Gridscan brings the Midnight redemption schedule along, when it is loaded and the caller may use it."""
+        """Each selected API brings its companions (config: companions) along, when they are loaded and the
+        caller may use them."""
         selected = set(selected)
-        if ("gridscan" in selected and self._registry.get_tools("midnight")
-                and (acc is None or "midnight" in acc.apis)):
-            selected.add("midnight")
+        for api_id in list(selected):
+            reg = self._registry.registration(api_id)
+            for c in (reg.companions if reg else []):
+                if self._registry.get_tools(c) and (acc is None or c in acc.apis):
+                    selected.add(c)
         return selected
+
+    def _companion_of(self, api_id: str) -> str:
+        """The API that brings this one along as a companion, or the API itself."""
+        for other in self._registry.api_ids:
+            reg = self._registry.registration(other)
+            if reg and api_id in reg.companions:
+                return other
+        return api_id
 
     def _get_tools_for_apis(self, api_ids: set[str], priority_only: bool = False) -> tuple[list[dict], list[dict]]:
         """Get tool lists (internal + OpenAI format) for the selected APIs.
@@ -533,14 +514,10 @@ Reply with ONLY the category name, nothing else."""
         oai_tools = []
         for api_id in api_ids:
             api_tools = self._registry.get_tools(api_id)
-            if priority_only:
-                priority_ops = (
-                    GRIDSCAN_PRIORITY_OPERATIONS if api_id == "gridscan"
-                    else KB_PRIORITY_OPERATIONS if api_id == "cardano_kb"
-                    else set()
-                )
-                if priority_ops:
-                    api_tools = [t for t in api_tools if t.get("_operation_id") in priority_ops]
+            reg = self._registry.registration(api_id)
+            if priority_only and reg and reg.priority_operations:
+                priority_ops = set(reg.priority_operations)
+                api_tools = [t for t in api_tools if t.get("_operation_id") in priority_ops]
             tools.extend(api_tools)
             for t in api_tools:
                 oai_tools.append({
@@ -553,95 +530,24 @@ Reply with ONLY the category name, nothing else."""
                 })
         return tools, oai_tools
 
-    def _partial_reference_note(self, session_id: str, message: str) -> str:
-        """Resolve "the tx ending 92b" / "43ab5bc9...7d6192b" to full identifiers the session
-        knows, so the model uses the real value instead of guessing one."""
-        refs = self._context.resolve_partial_references(session_id, message)
-        if not refs:
-            return ""
-        lines = ["", "", "## Partial identifiers in this message"]
-        for r in refs:
-            m = r["matches"]
-            if len(m) == 1:
-                lines.append(f'- "{r["written"]}" is {m[0]["kind"]} {m[0]["value"]} (from {m[0]["source"]}). Use this full value.')
-            elif m:
-                lines.append(f'- "{r["written"]}" matches {len(m)} remembered identifiers: '
-                             + ", ".join(x["value"] for x in m[:5]) + (" …" if len(m) > 5 else "")
-                             + ". Use them only if the user means all of them; otherwise ask which one.")
-            else:
-                lines.append(f'- "{r["written"]}" matches nothing remembered in this session. Do not guess the rest of it: '
-                             "call the endpoint that listed it again (for example the address's transactions) and find "
-                             "the full value there, or ask the user for it.")
-        return "\n".join(lines)
-
-    def _gridscan_get_tool(self, path: str) -> tuple[Any, dict | None]:
-        """(client, tool_def) for GridScan's GET endpoint at path, or (None, None) when it isn't loaded."""
-        for t in self._registry.get_tools("gridscan"):
-            if t.get("_path") == path and t.get("_method") == "GET":
-                return self._registry.get_client("gridscan"), t
-        return None, None
-
-    async def _probe_hash(self, value: str) -> tuple[str | None, str]:
-        """What a 64-hex hash is on chain: ("tx_hash" | "block_hash", how it was found), or (None, why not)."""
-        tried = False
-        for kind, path in HASH_PROBES:
-            client, tool = self._gridscan_get_tool(path)
-            if not client:
-                continue
-            tried = True
-            param = re.search(r"\{(\w+)\}", path).group(1)
-            r = await client.call_tool(tool, {param: value})
-            if r.get("success"):
-                return kind, f"GET {path}"
-            if r.get("status_code") not in (400, 404):
-                return None, f"not looked up: GridScan returned HTTP {r.get('status_code')}"
-        if not tried:
-            return None, "not looked up: GridScan isn't available"
-        return None, ("GridScan has no transaction or block with this hash: it may be from a testnet, not on "
-                      "chain yet, or mistyped")
-
     async def identify(self, text: str, session_id: str | None = None, probe: bool = True) -> list:
-        """The identifiers in text, each saying what it really is. A valid 64-hex hash is looked up
-        (transaction, then block) when the caller may use GridScan; what a lookup settles is
-        remembered for the session, so the same hash isn't looked up twice."""
-        idents = identifiers.find_identifiers(text)
-        memory = self._context.get_memory(session_id) if session_id else None
-        acc = access.current.get()
-        can_probe = probe and (acc is None or "gridscan" in acc.apis)
-        probes = 0
-        for ident in idents:
-            if ident.kind != "hash" or not ident.valid:
-                continue
-            known = memory.checked_hashes.get(ident.value) if memory else None
-            if not known and memory and memory.seen_as_block_hash(ident.value):
-                known = "block_hash"
-            if known:
-                ident.kind = known
-                continue
-            if not can_probe or probes >= MAX_HASH_PROBES:
-                ident.details["lookup"] = "not looked up, so which one it is isn't known"
-                continue
-            probes += 1
-            try:
-                kind, how = await self._probe_hash(ident.value)
-            except Exception as e:
-                kind, how = None, f"not looked up: {type(e).__name__}"
-            if kind:
-                ident.kind = kind
-                ident.details["found_by"] = how
-                if memory:
-                    memory.set_hash_kind(ident.value, kind)
-            else:
-                ident.details["lookup"] = how
-        return idents
+        """The identifiers in a text, from the plug-ins that recognise them ([] without one)."""
+        found = []
+        for plugin in self.plugins:
+            got = await plugin.identify(text, session_id, probe)
+            if got:
+                found.extend(got)
+        return found
 
-    async def _identifier_note(self, session_id: str, message: str) -> str:
-        """What each identifier in the user's message really is, for the system prompt ("" if none)."""
-        try:
-            return identifiers.note(await self.identify(message, session_id))
-        except Exception as e:
-            logger.warning(f"Identifier check failed: {type(e).__name__}: {e}")
-            return ""
+    async def _plugin_notes(self, session_id: str, message: str) -> str:
+        """What the plug-ins checked about the user's message, for the system prompt ("" if nothing)."""
+        notes = []
+        for plugin in self.plugins:
+            try:
+                notes.append(await plugin.inspect_message(session_id, message))
+            except Exception as e:
+                logger.warning(f"Plug-in {plugin.name}: message check failed: {type(e).__name__}: {e}")
+        return "".join(n for n in notes if n)
 
     def _build_litellm_params(self, messages: list, system_prompt: str, tools: list[dict] | None = None) -> dict:
         """Build the litellm.acompletion() params for either Emergent or raw Anthropic."""
@@ -674,69 +580,6 @@ Reply with ONLY the category name, nothing else."""
 
         return params
 
-    # Assets whose decimals the API doesn't return (its "metadata" is null for them). Source: the
-    # Cardano Token Registry (tokens.cardano.org). Lovelace is ADA with 6 decimals.
-    KNOWN_ASSETS = {
-        "lovelace": ("ADA", 6),
-        "0691b2fecca1ac4f53cb6dfb00b7013e561d1f34403b957cbb5af1fa4e49474854": ("NIGHT", 6),
-    }
-
-    @staticmethod
-    def _display(quantity: int, decimals: int, ticker: str) -> str:
-        whole, frac = divmod(abs(quantity), 10 ** decimals)
-        sign = "-" if quantity < 0 else ""
-        text = f"{sign}{whole:,}" + (f".{frac:0{decimals}d}" if decimals else "")
-        return f"{text} {ticker}".strip()
-
-    @classmethod
-    def _with_amounts(cls, data: Any, known: dict | None = None) -> Any:
-        """A copy of an API response where each raw token quantity whose decimals are known gets
-        "quantity_display" ("46,832.755610 NIGHT") plus "asset_ticker" and "asset_decimals", so the
-        model never guesses decimals. Decimals come from the response's own registry metadata,
-        else KNOWN_ASSETS. The /raw payload is left as it is."""
-        known = cls.KNOWN_ASSETS if known is None else known
-        if isinstance(data, list):
-            return [cls._with_amounts(v, known) for v in data]
-        if not isinstance(data, dict):
-            return data
-        out = {key: cls._with_amounts(value, known) for key, value in data.items()}
-        unit = data.get("unit") or data.get("asset")
-        quantity = data.get("quantity")
-        if isinstance(unit, str) and "quantity_display" not in data and (
-                isinstance(quantity, int) and not isinstance(quantity, bool)
-                or isinstance(quantity, str) and quantity.lstrip("-").isdigit()):
-            meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-            decimals, ticker = meta.get("decimals"), meta.get("ticker") or meta.get("name")
-            if not isinstance(decimals, int) or isinstance(decimals, bool):
-                decimals = None
-            if decimals is None and unit in known:
-                ticker, decimals = known[unit]
-            if decimals is not None and 0 <= decimals <= 18:
-                ticker = ticker or ""
-                out["quantity_display"] = cls._display(int(quantity), decimals, ticker)
-                out["asset_ticker"], out["asset_decimals"] = ticker, decimals
-        return out
-
-    @staticmethod
-    def _with_utc_times(data: Any) -> Any:
-        """A copy of an API response with "<key>_utc" added next to every Unix time in seconds
-        (``time``, ``block_time``, ``start_time``...), so the model reads dates instead of
-        converting timestamps itself, which it gets wrong. The /raw payload is left as it is."""
-        if isinstance(data, list):
-            return [MarsAgent._with_utc_times(v) for v in data]
-        if not isinstance(data, dict):
-            return data
-        out = {}
-        for key, value in data.items():
-            out[key] = MarsAgent._with_utc_times(value)
-            if (key == "time" or key.endswith("_time")) and f"{key}_utc" not in data:
-                seconds = value if isinstance(value, int) and not isinstance(value, bool) else (
-                    int(value) if isinstance(value, str) and value.isdigit() else None)
-                if seconds is not None and 1_000_000_000 <= seconds <= 4_102_444_800:
-                    out[f"{key}_utc"] = datetime.fromtimestamp(seconds, timezone.utc).strftime(
-                        "%Y-%m-%d %H:%M:%S UTC")
-        return out
-
     async def _execute_tool(self, tool_name: str, arguments: dict | str) -> tuple[str, Any, dict]:
         """Execute a single tool call.
 
@@ -760,7 +603,7 @@ Reply with ONLY the category name, nothing else."""
             except json.JSONDecodeError:
                 arguments = {}
 
-        api_id = tool_def.get("_api_id") or "gridscan"
+        api_id = tool_def.get("_api_id") or ""
         resolved = self._registry.resolve_tool(tool_name)
         client = resolved[0] if resolved else self._registry.get_client(api_id)
         if client is None:
@@ -787,18 +630,24 @@ Reply with ONLY the category name, nothing else."""
                 "message": result["data"],
             }
 
-        if api_id == "gridscan" and call["status_code"] == 404 and (unused := _unused_identifier(arguments)):
-            # GridScan has no record of an address that has never been used: that's an answer, not an error.
-            payload = unused
-            call["success"] = True
-            call["no_history"] = True
+        if call["status_code"] == 404:
+            # A plug-in may know a 404 is an answer (a never-used address), not an error.
+            for plugin in self.plugins:
+                answer = plugin.on_not_found(api_id, tool_name, arguments if isinstance(arguments, dict) else {})
+                if answer is not None:
+                    payload = answer
+                    call["success"] = True
+                    call["no_history"] = True
+                    break
 
-        # V2: Only apply Gridscan-specific preprocessing to Gridscan results
-        if api_id == "gridscan":
-            result_text = json.dumps(self._with_amounts(self._with_utc_times(payload)), indent=2, default=str)
-        else:
-            # KB results: pass through without blockchain-specific transforms
-            result_text = json.dumps(payload, indent=2, default=str)
+        # The API's transforms (config: transforms) shape what the model sees; the payload stays as it is.
+        shown = payload
+        reg = self._registry.registration(api_id)
+        for name in (reg.transforms if reg else []):
+            fn = self._transforms.get(name)
+            if fn:
+                shown = fn(shown)
+        result_text = json.dumps(shown, indent=2, default=str)
 
         # Cap what the model sees; the complete payload is still returned for /raw output.
         if len(result_text) > 50000:
@@ -810,7 +659,7 @@ Reply with ONLY the category name, nothing else."""
         """
         Process a user message and return the agent's response.
 
-        V2: Intelligently routes requests to Gridscan, Cardano KB, or both.
+        Routes the question to the API(s) it needs (see _route_request).
 
         Commands:
             /raw <query>  — returns complete unformatted JSON from API calls
@@ -891,9 +740,9 @@ Reply with ONLY the category name, nothing else."""
         apis_actually_used: set[str] = set()
 
         # Fixed lookups (/raw) name exactly the calls to make, so they get no identifier check.
-        id_note = "" if raw_mode else await self._identifier_note(session_id, actual_message)
+        id_note = "" if raw_mode else await self._plugin_notes(session_id, actual_message)
         system_prompt = self._build_system_prompt(session_id, selected_apis, priority_mode=use_priority)
-        system_prompt += self._partial_reference_note(session_id, actual_message) + id_note
+        system_prompt += id_note
         if raw_mode:
             system_prompt += "\n\nIMPORTANT: The user wants RAW JSON output. After calling the API, return the COMPLETE unformatted JSON response in a code block. Do NOT summarize, do NOT omit any fields, do NOT add commentary. Just the raw JSON."
 
@@ -1013,18 +862,20 @@ Reply with ONLY the category name, nothing else."""
                         active_tool_map[tool_name] = self._tool_map[tool_name]
 
                     result_text, payload, call = await self._execute_tool(tool_name, args)
-                    api_id = call.get("api_id", "gridscan")
+                    api_id = call.get("api_id", "")
                     apis_actually_used.add(api_id)
 
                     if call["success"]:
-                        self._context.remember_api_result(session_id, tool_name, args if isinstance(args, dict) else {}, payload)
-                        # Track which API was consulted in session memory
+                        self._context.remember_api_result(session_id, tool_name, args if isinstance(args, dict) else {},
+                                                          payload, api_id=api_id)
+                        # Track which API was consulted in session memory (a companion counts as its API)
                         memory = self._context.get_memory(session_id)
-                        memory.last_api_consulted = "gridscan" if api_id == "midnight" else api_id
-                        # KB-specific: remember entry_ids, chunk_ids from KB results
-                        if api_id == "cardano_kb" and isinstance(payload, dict):
-                            self._remember_kb_references(memory, tool_name, payload)
-                        if api_id == "cardano_kb":
+                        memory.last_api_consulted = self._companion_of(api_id)
+                        # Knowledge entries (config: transforms: [evidence]) are remembered and attributed
+                        reg = self._registry.registration(api_id)
+                        if reg and "evidence" in reg.transforms:
+                            if isinstance(payload, dict):
+                                self._remember_kb_references(memory, tool_name, payload)
                             collect_evidence(evidence, payload)
                     tool_calls_made.append({"tool": tool_name, **call, "arguments": args})
 
@@ -1072,7 +923,7 @@ Reply with ONLY the category name, nothing else."""
                         )
                         oai_messages.append({"role": "user", "content": expansion_note})
                         system_prompt = self._build_system_prompt(session_id, selected_apis)
-                        system_prompt += self._partial_reference_note(session_id, actual_message) + id_note
+                        system_prompt += id_note
                         continue
 
                 # In raw mode, override the reply with the actual raw JSON
@@ -1083,7 +934,7 @@ Reply with ONLY the category name, nothing else."""
                         json_blocks.append(f"**{rj['endpoint']}{api_label}**\n```json\n{json.dumps(rj['data'], indent=2, default=str)}\n```")
                     reply_text = "\n\n".join(json_blocks)
                 else:
-                    reply_text = self._context.expand_shortened(session_id, reply_text)
+                    reply_text = self._context.expand_references(session_id, reply_text)
 
                 if len(apis_actually_used & CORE_APIS) > 1:
                     self._context.get_memory(session_id).last_api_consulted = "both"
@@ -1115,7 +966,7 @@ Reply with ONLY the category name, nothing else."""
     def _needs_other_api(self, reply_text: str, other_apis: set[str]) -> bool:
         """Detect if the model's response indicates it needs the other API."""
         lower = reply_text.lower()
-        if "cardano_kb" in other_apis or "knowledge" in other_apis:
+        if "bridgebot_kb" in other_apis or "knowledge" in other_apis:
             indicators = [
                 "technical documentation", "knowledge base", "don't have access to documentation",
                 "can't access technical", "protocol specification", "i would need",
@@ -1230,18 +1081,12 @@ Reply with ONLY the category name, nothing else."""
         return self._registry
 
     def get_session_memory(self, session_id: str) -> dict:
-        mem = self._context.get_memory(session_id) if self._context.has_session(session_id) else SessionMemory()
-        return {
-            "stake_addresses": mem.stake_addresses,
-            "payment_addresses": mem.payment_addresses,
-            "pool_ids": mem.pool_ids,
-            "tx_hashes": mem.tx_hashes,
-            "block_hashes": mem.block_hashes,
-            "drep_ids": mem.drep_ids,
-            "asset_units": mem.asset_units,
-            "epochs": mem.epochs,
-            "block_numbers": mem.block_numbers,
-            "last_entity": {"type": mem.last_entity_type, "value": mem.last_entity_value},
+        mem = self._context.get_memory(session_id) if self._context.has_session(session_id) else None
+        out = {}
+        for plugin in self.plugins:
+            out.update(plugin.state_dict(mem.plugins.get(plugin.name) if mem else None))
+        mem = mem or SessionMemory()
+        return out | {
             "last_api_consulted": mem.last_api_consulted,
             "kb_entry_ids": mem.kb_entry_ids,
             "kb_chunk_ids": mem.kb_chunk_ids,

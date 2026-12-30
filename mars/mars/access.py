@@ -10,16 +10,18 @@ classes and workspaces it is allowed:
       "data_classes": ["public_web", "org_faq", "internal_tech_note", "uploaded_document",
                        "customer_ticket_solution"], "workspaces": ["<instance id>"]}]
 
-Every Cardano Knowledge Base request made for a caller is then limited, before it is sent, to:
-  - the Knowledge Base key for the caller's tier: CARDANO_KB_API_KEY_PUBLIC (kb.read) when the caller
-    may only see public classes, otherwise CARDANO_KB_API_KEY_FULL, so the Knowledge Base itself refuses
-    what the tier may not see;
+A caller may only use the APIs listed in its "apis" (default: every configured API), for routing, tools
+and direct calls. Every request to an API with the ``workspace_knowledge`` policy (config: ``access:
+workspace_knowledge``; the knowledge base) made for a caller is then limited, before it is sent, to:
+  - that API's key for the caller's tier (``auth.key_by_tier``): "public" (kb.read) when the caller may
+    only see public classes, otherwise "full", so the knowledge base itself refuses what the tier may not
+    see;
   - the workspace the caller named (X-Workspace-Id), which must be one of its workspaces;
   - the caller's knowledge classes (the data_class filter, which can only narrow);
 and anything in the response outside those classes or that workspace is dropped before the model, the
 caller or the session memory sees it. Nothing in a request (message text, tool arguments) can widen this.
 
-Without a callers file the server behaves as before (one AGENT_API_KEY, one Knowledge Base key).
+Without a callers file the server behaves as before (one AGENT_API_KEY, each API's own key).
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ from typing import Any, Optional
 PUBLIC_CLASSES = frozenset({"public_web", "org_faq"})
 ALL_CLASSES = frozenset({"public_web", "org_faq", "internal_tech_note", "uploaded_document",
                          "customer_ticket_solution"})
-KNOWN_APIS = frozenset({"gridscan", "cardano_kb", "midnight"})
+WORKSPACE_KNOWLEDGE = "workspace_knowledge"
 _CALLER_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -46,7 +48,7 @@ class Caller:
     key_sha256: str
     data_classes: frozenset
     workspaces: frozenset            # "*" = any workspace the Knowledge Base keys cover
-    apis: frozenset = KNOWN_APIS
+    apis: frozenset = frozenset()    # the configured APIs it may use (set by load_callers)
 
     def allows_workspace(self, workspace: str) -> bool:
         return bool(workspace) and ("*" in self.workspaces or workspace in self.workspaces)
@@ -68,14 +70,27 @@ class Access:
     caller_id: str
     workspace: str                   # "" = none named: no Knowledge Base access
     data_classes: frozenset
-    kb_key: str
-    apis: frozenset = KNOWN_APIS
+    tier: str                        # "public" or "full": which of an API's key_by_tier keys to send
+    apis: frozenset = frozenset()
     key_classes: frozenset = ALL_CLASSES   # what the tier's Knowledge Base key itself grants
 
 
 current: contextvars.ContextVar[Optional[Access]] = contextvars.ContextVar("access", default=None)
 
 _callers: dict[str, Caller] = {}
+_known_apis: frozenset = frozenset()       # every configured API id
+_workspace_apis: frozenset = frozenset()   # those with the workspace_knowledge policy
+
+
+def configure(known_apis, workspace_apis=()) -> None:
+    """The configured API ids, and which of them have the workspace_knowledge policy. Called once the
+    config is read, before load_callers."""
+    global _known_apis, _workspace_apis
+    _known_apis, _workspace_apis = frozenset(known_apis), frozenset(workspace_apis)
+
+
+def workspace_apis() -> frozenset:
+    return _workspace_apis
 
 
 def enforced() -> bool:
@@ -112,9 +127,10 @@ def load_callers(path: str = "") -> dict[str, Caller]:
         workspaces = frozenset(str(w) for w in (r.get("workspaces") or []) if str(w).strip())
         if not workspaces:
             raise ValueError(f"callers file: {cid}: workspaces must be a non-empty list")
-        apis = frozenset(r.get("apis") or KNOWN_APIS)
-        if not apis <= KNOWN_APIS:
-            raise ValueError(f"callers file: {cid}: apis must be a subset of {sorted(KNOWN_APIS)}")
+        apis = frozenset(r.get("apis") or _known_apis)
+        if not apis <= _known_apis:
+            raise ValueError(f"callers file: {cid}: apis must be configured API ids ({', '.join(sorted(_known_apis))}); "
+                             f"not configured: {', '.join(sorted(apis - _known_apis))}")
         if r.get("disabled"):
             continue
         loaded[cid] = Caller(cid, sha, classes, workspaces, apis)
@@ -136,20 +152,15 @@ def identify(raw_key: str) -> Optional[Caller]:
     return found
 
 
-def kb_key_for(caller: Caller) -> str:
-    """The Knowledge Base key for the caller's tier; "" when that key is not configured (fail closed)."""
-    name = "CARDANO_KB_API_KEY_PUBLIC" if caller.tier == "public" else "CARDANO_KB_API_KEY_FULL"
-    return os.environ.get(name, "")
-
-
 def access_for(caller: Caller, workspace: str, apis: Optional[list] = None) -> Access:
-    """The per-request limits. `apis` (from the request) can only narrow the caller's APIs."""
+    """The per-request limits. `apis` (from the request) can only narrow the caller's APIs. Without an
+    authorised workspace, no workspace_knowledge API is available."""
     allowed = caller.apis if not apis else caller.apis & frozenset(apis)
     ws = workspace if caller.allows_workspace(workspace) else ""
     if not ws:
-        allowed = allowed - {"cardano_kb"}
+        allowed = allowed - _workspace_apis
     key_classes = PUBLIC_CLASSES if caller.tier == "public" else ALL_CLASSES
-    return Access(caller.caller_id, ws, caller.data_classes, kb_key_for(caller), allowed, key_classes)
+    return Access(caller.caller_id, ws, caller.data_classes, caller.tier, allowed, key_classes)
 
 
 def session_key(caller_id: str, workspace: str, session_id: str) -> str:
@@ -165,7 +176,7 @@ def external_session_id(internal: str) -> str:
     return internal.split("|", 2)[-1]
 
 
-# --- Knowledge Base requests -------------------------------------------------------------------
+# --- The workspace_knowledge policy: knowledge base requests ----------------------------------
 
 _NO_INSTANCE_PARAM = {"/v1/capabilities", "/v1/search-methods", "/v1/schema"}
 
@@ -188,12 +199,14 @@ def _narrow(requested: Any, allowed: frozenset) -> list:
     return sorted(allowed & frozenset(str(x) for x in requested))
 
 
-def limit_kb_request(acc: Access, path_template: str, method: str, query: dict, body: dict) -> Optional[str]:
+def limit_kb_request(acc: Access, path_template: str, method: str, query: dict, body: dict,
+                     key: Optional[str] = None) -> Optional[str]:
     """Apply the caller's limits to one Knowledge Base request, in place. Returns a reason to refuse
-    it instead (no workspace, or nothing left to search), else None."""
-    if not acc.workspace or "cardano_kb" not in acc.apis:
+    it instead (no workspace, no key for the caller's tier, or nothing left to search), else None.
+    ``key``: the tier key that will be sent (the client always passes it; None = not checked here)."""
+    if not acc.workspace:
         return "The Knowledge Base is not available for this request (no authorised workspace)."
-    if not acc.kb_key:
+    if key is not None and not key:
         return "The Knowledge Base is not configured for this caller."
     if path_template not in _NO_INSTANCE_PARAM:
         query["instance_id"] = acc.workspace           # replaces anything the model sent

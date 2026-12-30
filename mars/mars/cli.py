@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Interactive CLI for testing the Gridscan Agent locally.
+Interactive CLI for testing MARS locally (the Cardano setup unless MARS_CONFIG names a config file).
 
 Usage:
     python -m mars.cli --anthropic-key sk-... --gridscan-key YOUR_KEY
@@ -17,6 +17,7 @@ import asyncio
 import argparse
 
 from mars import MarsAgent, AgentConfig
+from mars.config_file import ConfigError, load_config
 
 
 def print_colored(text: str, color: str = ""):
@@ -36,10 +37,10 @@ def print_colored(text: str, color: str = ""):
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="Gridscan Agent CLI Tester")
+    parser = argparse.ArgumentParser(description="MARS CLI tester")
     parser.add_argument("--anthropic-key", default=os.environ.get("ANTHROPIC_API_KEY", ""))
     parser.add_argument("--gridscan-key", default=os.environ.get("GRIDSCAN_API_KEY", ""))
-    parser.add_argument("--model", default="claude-sonnet-4-20250514")
+    parser.add_argument("--model", default=None, help="default: the config's model, else claude-sonnet-5-5")
     parser.add_argument("--session", default="cli-test")
     parser.add_argument("--base-url", default="https://ada.api.gridscan.io")
     args = parser.parse_args()
@@ -51,13 +52,20 @@ async def main():
     config = AgentConfig(
         anthropic_api_key=args.anthropic_key,
         gridscan_api_key=args.gridscan_key,
-        model=args.model,
         gridscan_base_url=args.base_url,
     )
+    if os.environ.get("MARS_CONFIG"):
+        try:
+            config = load_config(os.environ["MARS_CONFIG"], base=config)
+        except ConfigError as e:
+            print_colored(f"ERROR: {e}", "red")
+            sys.exit(1)
+    if args.model:
+        config.model = args.model
 
     agent = MarsAgent(config=config)
 
-    print_colored("\n  Gridscan Agent — Interactive Test CLI", "bold")
+    print_colored("\n  MARS — Interactive Test CLI", "bold")
     print_colored("  Loading API endpoints...", "dim")
 
     await agent.initialize()

@@ -5,7 +5,7 @@ Tests the agent's KB retrieval against mocked HTTP responses that conform
 to the actual Cardano KB OpenAPI specification. No live API connectivity needed.
 
 All response fixtures are synthetic and sanitised. They follow the actual
-API contract from cardano-kb-openapi.json but do not contain real knowledge content.
+API contract from bridgebot-kb-openapi.json but do not contain real knowledge content.
 """
 import asyncio
 import json
@@ -20,13 +20,14 @@ import httpx
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from mars.config import AgentConfig, default_gridscan_registration, default_cardano_kb_registration
+from mars.config import AgentConfig
+from tests.cardano_setup import default_gridscan_registration, default_bridgebot_kb_registration
 from mars.api_client import ApiClient
 from mars.registry import APIRegistry
 
 
 # ---- Synthetic KB Response Fixtures ----
-# These follow the actual API contract from cardano-kb-openapi.json
+# These follow the actual API contract from bridgebot-kb-openapi.json
 
 SEARCH_HYBRID_RESPONSE = {
     "data": [
@@ -189,7 +190,7 @@ class TestKBContractTests:
             base_url="http://kb-test.local",
             api_key="ckb_test_key123",
             auth_header_name="X-API-Key",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         # Replace the httpx client with our mock transport
         client._client = httpx.AsyncClient(transport=transport, base_url="http://kb-test.local")
@@ -200,14 +201,14 @@ class TestKBContractTests:
         """Verify the client correctly constructs a KB search request."""
         client, transport = kb_client
         tool_def = {
-            "name": "cardano_kb_searchHybrid",
+            "name": "bridgebot_kb_searchHybrid",
             "_path": "/v1/search/hybrid",
             "_method": "POST",
             "_params_map": {
                 "query": {"in": "body"},
                 "limit": {"in": "body"},
             },
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"query": "how does staking work", "limit": 5})
         assert result["success"]
@@ -223,13 +224,13 @@ class TestKBContractTests:
         """Verify CIP retrieval with path parameter."""
         client, transport = kb_client
         tool_def = {
-            "name": "cardano_kb_getCip",
+            "name": "bridgebot_kb_getCip",
             "_path": "/v1/cips/{number}",
             "_method": "GET",
             "_params_map": {
                 "number": {"in": "path"},
             },
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"number": 1694})
         assert result["success"]
@@ -239,11 +240,11 @@ class TestKBContractTests:
     async def test_get_entry_request(self, kb_client):
         client, transport = kb_client
         tool_def = {
-            "name": "cardano_kb_getEntry",
+            "name": "bridgebot_kb_getEntry",
             "_path": "/v1/entries/{entry_id}",
             "_method": "GET",
             "_params_map": {"entry_id": {"in": "path"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"entry_id": "e_01HQRST"})
         assert result["success"]
@@ -253,11 +254,11 @@ class TestKBContractTests:
     async def test_provenance_retrieval(self, kb_client):
         client, transport = kb_client
         tool_def = {
-            "name": "cardano_kb_getEntryProvenance",
+            "name": "bridgebot_kb_getEntryProvenance",
             "_path": "/v1/entries/{entry_id}/provenance",
             "_method": "GET",
             "_params_map": {"entry_id": {"in": "path"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"entry_id": "e_01HQRST"})
         assert result["success"]
@@ -268,11 +269,11 @@ class TestKBContractTests:
         """KB API returns RFC 9457 problem+json for missing resources."""
         client, transport = kb_client
         tool_def = {
-            "name": "cardano_kb_getEntry",
+            "name": "bridgebot_kb_getEntry",
             "_path": "/v1/entries/{entry_id}",
             "_method": "GET",
             "_params_map": {"entry_id": {"in": "path"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"entry_id": "e_nonexistent"})
         assert not result["success"]
@@ -290,16 +291,16 @@ class TestKBContractTests:
     async def test_call_log_records_api_id(self, kb_client):
         client, transport = kb_client
         tool_def = {
-            "name": "cardano_kb_searchHybrid",
+            "name": "bridgebot_kb_searchHybrid",
             "_path": "/v1/search/hybrid",
             "_method": "POST",
             "_params_map": {"query": {"in": "body"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         await client.call_tool(tool_def, {"query": "test"})
         log = client.call_log
         assert len(log) == 1
-        assert log[0]["api_id"] == "cardano_kb"
+        assert log[0]["api_id"] == "bridgebot_kb"
 
 
 class TestKBSearchStrategies:
@@ -337,7 +338,7 @@ class TestKBSearchStrategies:
             base_url="http://kb-test.local",
             api_key="ckb_test_key",
             auth_header_name="X-API-Key",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         client._client = httpx.AsyncClient(transport=transport, base_url="http://kb-test.local")
         return client, transport
@@ -346,11 +347,11 @@ class TestKBSearchStrategies:
     async def test_hybrid_search_for_broad_question(self, mock_responses):
         client, transport = self._make_client(mock_responses)
         tool_def = {
-            "name": "cardano_kb_searchHybrid",
+            "name": "bridgebot_kb_searchHybrid",
             "_path": "/v1/search/hybrid",
             "_method": "POST",
             "_params_map": {"query": {"in": "body"}, "limit": {"in": "body"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"query": "how does staking work", "limit": 10})
         assert result["success"]
@@ -360,11 +361,11 @@ class TestKBSearchStrategies:
     async def test_exact_search_for_identifier(self, mock_responses):
         client, transport = self._make_client(mock_responses)
         tool_def = {
-            "name": "cardano_kb_searchExact",
+            "name": "bridgebot_kb_searchExact",
             "_path": "/v1/search/exact",
             "_method": "POST",
             "_params_map": {"query": {"in": "body"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"query": "Ouroboros Praos"})
         assert result["success"]
@@ -374,11 +375,11 @@ class TestKBSearchStrategies:
     async def test_code_search(self, mock_responses):
         client, transport = self._make_client(mock_responses)
         tool_def = {
-            "name": "cardano_kb_searchCode",
+            "name": "bridgebot_kb_searchCode",
             "_path": "/v1/search/code",
             "_method": "POST",
             "_params_map": {"query": {"in": "body"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"query": "PlutusTx.compile"})
         assert result["success"]
@@ -394,15 +395,15 @@ class TestKBReliability:
             base_url="http://unreachable:9999",
             api_key="test",
             auth_header_name="X-API-Key",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
             timeout=1,
         )
         tool_def = {
-            "name": "cardano_kb_searchHybrid",
+            "name": "bridgebot_kb_searchHybrid",
             "_path": "/v1/search/hybrid",
             "_method": "POST",
             "_params_map": {"query": {"in": "body"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"query": "test"})
         assert not result["success"]
@@ -418,15 +419,15 @@ class TestKBReliability:
             base_url="http://kb-test.local",
             api_key="bad_key",
             auth_header_name="X-API-Key",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         client._client = httpx.AsyncClient(transport=transport, base_url="http://kb-test.local")
         tool_def = {
-            "name": "cardano_kb_searchHybrid",
+            "name": "bridgebot_kb_searchHybrid",
             "_path": "/v1/search/hybrid",
             "_method": "POST",
             "_params_map": {"query": {"in": "body"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"query": "test"})
         assert not result["success"]
@@ -442,15 +443,15 @@ class TestKBReliability:
             base_url="http://kb-test.local",
             api_key="test",
             auth_header_name="X-API-Key",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         client._client = httpx.AsyncClient(transport=transport, base_url="http://kb-test.local")
         tool_def = {
-            "name": "cardano_kb_searchHybrid",
+            "name": "bridgebot_kb_searchHybrid",
             "_path": "/v1/search/hybrid",
             "_method": "POST",
             "_params_map": {"query": {"in": "body"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"query": "nonexistent topic"})
         assert result["success"]
@@ -542,7 +543,7 @@ class TestBrowsingContractTests:
             base_url="http://kb-test.local",
             api_key="ckb_test_key",
             auth_header_name="X-API-Key",
-            api_id="cardano_kb",
+            api_id="bridgebot_kb",
         )
         client._client = httpx.AsyncClient(transport=transport, base_url="http://kb-test.local")
         return client, transport
@@ -551,14 +552,14 @@ class TestBrowsingContractTests:
     async def test_listEntries_with_category_filter(self):
         client, transport = self._make_client({"GET /v1/entries": LIST_ENTRIES_RESPONSE})
         tool_def = {
-            "name": "cardano_kb_listEntries",
+            "name": "bridgebot_kb_listEntries",
             "_path": "/v1/entries",
             "_method": "GET",
             "_params_map": {
                 "category": {"in": "query"},
                 "limit": {"in": "query"},
             },
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"category": "staking", "limit": 20})
         assert result["success"]
@@ -572,14 +573,14 @@ class TestBrowsingContractTests:
     async def test_listEntries_with_date_filter(self):
         client, transport = self._make_client({"GET /v1/entries": LIST_ENTRIES_RESPONSE})
         tool_def = {
-            "name": "cardano_kb_listEntries",
+            "name": "bridgebot_kb_listEntries",
             "_path": "/v1/entries",
             "_method": "GET",
             "_params_map": {
                 "created_since": {"in": "query"},
                 "sort": {"in": "query"},
             },
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"created_since": "2026-01-01", "sort": "created_at"})
         assert result["success"]
@@ -588,7 +589,7 @@ class TestBrowsingContractTests:
     async def test_listChunks_with_metadata_filter(self):
         client, transport = self._make_client({"GET /v1/chunks": LIST_CHUNKS_RESPONSE})
         tool_def = {
-            "name": "cardano_kb_listChunks",
+            "name": "bridgebot_kb_listChunks",
             "_path": "/v1/chunks",
             "_method": "GET",
             "_params_map": {
@@ -596,7 +597,7 @@ class TestBrowsingContractTests:
                 "tag": {"in": "query"},
                 "limit": {"in": "query"},
             },
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"category": "staking", "tag": "ouroboros", "limit": 10})
         assert result["success"]
@@ -606,14 +607,14 @@ class TestBrowsingContractTests:
     async def test_listFaqs_returns_curated_answers(self):
         client, transport = self._make_client({"GET /v1/faqs": LIST_FAQS_RESPONSE})
         tool_def = {
-            "name": "cardano_kb_listFaqs",
+            "name": "bridgebot_kb_listFaqs",
             "_path": "/v1/faqs",
             "_method": "GET",
             "_params_map": {
                 "category": {"in": "query"},
                 "limit": {"in": "query"},
             },
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"category": "general", "limit": 10})
         assert result["success"]
@@ -624,11 +625,11 @@ class TestBrowsingContractTests:
         """With kb.read scope, listTechnicalNotes returns empty (not an error)."""
         client, transport = self._make_client({"GET /v1/technical-notes": LIST_TECHNICAL_NOTES_RESPONSE})
         tool_def = {
-            "name": "cardano_kb_listTechnicalNotes",
+            "name": "bridgebot_kb_listTechnicalNotes",
             "_path": "/v1/technical-notes",
             "_method": "GET",
             "_params_map": {"limit": {"in": "query"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"limit": 20})
         assert result["success"]
@@ -639,11 +640,11 @@ class TestBrowsingContractTests:
         """With kb.internal scope, listTechnicalNotes returns actual data."""
         client, transport = self._make_client({"GET /v1/technical-notes": LIST_TECHNICAL_NOTES_INTERNAL_RESPONSE})
         tool_def = {
-            "name": "cardano_kb_listTechnicalNotes",
+            "name": "bridgebot_kb_listTechnicalNotes",
             "_path": "/v1/technical-notes",
             "_method": "GET",
             "_params_map": {"limit": {"in": "query"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"limit": 20})
         assert result["success"]
@@ -659,11 +660,11 @@ class TestBrowsingContractTests:
         }
         client, transport = self._make_client({"GET /v1/entries": paginated})
         tool_def = {
-            "name": "cardano_kb_listEntries",
+            "name": "bridgebot_kb_listEntries",
             "_path": "/v1/entries",
             "_method": "GET",
             "_params_map": {"cursor": {"in": "query"}, "limit": {"in": "query"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         result = await client.call_tool(tool_def, {"cursor": "prev_xyz", "limit": 20})
         assert result["success"]
@@ -674,11 +675,11 @@ class TestBrowsingContractTests:
         """Verify KB auth header is sent for browsing operations."""
         client, transport = self._make_client({"GET /v1/entries": LIST_ENTRIES_RESPONSE})
         tool_def = {
-            "name": "cardano_kb_listEntries",
+            "name": "bridgebot_kb_listEntries",
             "_path": "/v1/entries",
             "_method": "GET",
             "_params_map": {"limit": {"in": "query"}},
-            "_api_id": "cardano_kb",
+            "_api_id": "bridgebot_kb",
         }
         await client.call_tool(tool_def, {"limit": 5})
         assert transport.calls[0]["headers"]["x-api-key"] == "ckb_test_key"

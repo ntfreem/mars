@@ -4,8 +4,8 @@ HTTP client for making API calls using tool metadata.
 Handles authentication, rate limiting, URL building from tool definitions,
 and returns raw JSON responses.
 
-V2: supports configurable auth headers for different APIs (Gridscan, Cardano KB, etc.),
-circuit breaker for failure resilience.
+Each API has its own auth header, rate limit and circuit breaker; an API with the workspace_knowledge
+access policy also gets the caller's limits (access.py).
 """
 import time
 import json
@@ -137,36 +137,28 @@ class CircuitBreaker:
 
 class ApiClient:
     """
-    Makes HTTP calls to an API using tool metadata.
-
-    V2: auth_header_name and auth_header_value_prefix allow configuring authentication
-    for different APIs. Defaults to Gridscan's x-project-id header for backward compatibility.
+    Makes HTTP calls to one API using tool metadata (the registry makes one per configured API).
 
     Usage:
-        # Gridscan (backward compatible)
-        client = ApiClient(base_url="https://ada.api.gridscan.io", api_key="...")
-
-        # Cardano KB
-        client = ApiClient(
-            base_url="https://kb-api.example.com",
-            api_key="ckb_key_secret",
-            auth_header_name="X-API-Key",
-        )
+        client = ApiClient(base_url="https://helpdesk.example.com", api_id="helpdesk",
+                           api_key="...", auth_header_name="Authorization", auth_header_value_prefix="Bearer ")
     """
 
     def __init__(
         self,
-        base_url: str = "https://ada.api.gridscan.io",
+        base_url: str = "",
         api_key: str = "",
         timeout: int = 30,
         max_per_minute: int = 50,
         max_log_entries: int = 10_000,
-        auth_header_name: str = "x-project-id",
+        auth_header_name: str = "",
         auth_header_value_prefix: str = "",
-        api_id: str = "gridscan",
+        api_id: str = "api",
         circuit_breaker_threshold: int = 5,
         circuit_breaker_cooldown: float = 30.0,
         extra_headers: Optional[dict] = None,
+        access_policy: str = "",
+        key_by_tier: Optional[dict] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -175,6 +167,8 @@ class ApiClient:
         self.auth_header_value_prefix = auth_header_value_prefix
         self.api_id = api_id
         self.extra_headers = dict(extra_headers or {})
+        self.access_policy = access_policy        # "workspace_knowledge": the caller's workspace and classes apply
+        self.key_by_tier = dict(key_by_tier or {})  # with a caller, its tier's key is sent instead of api_key
         self.rate_limiter = RateLimiter(max_per_minute)
         self.circuit_breaker = CircuitBreaker(circuit_breaker_threshold, circuit_breaker_cooldown)
         self._client = httpx.AsyncClient(timeout=timeout)
@@ -233,16 +227,17 @@ class ApiClient:
         if missing:
             return self._rejected(tool_def, "Missing required path parameter(s): " + ", ".join(missing))
 
-        # Per-caller limits (see access.py): which APIs, and for the Knowledge Base the caller's
-        # workspace, knowledge classes and Knowledge Base key. Nothing the model sends can widen them.
+        # Per-caller limits (see access.py): which APIs, and for an API with the workspace_knowledge
+        # policy the caller's workspace, knowledge classes and tier key. Nothing the model sends can widen them.
         acc = access.current.get()
         api_of_tool = tool_def.get("_api_id") or self.api_id
-        is_kb = api_of_tool == "cardano_kb"
+        is_kb = self.access_policy == access.WORKSPACE_KNOWLEDGE
+        tier_key = self.key_by_tier.get(acc.tier, "") if (is_kb and acc is not None) else ""
         if acc is not None and api_of_tool not in acc.apis:
             return self._rejected(tool_def, f"The {api_of_tool} API is not available for this request.")
         if is_kb and (acc is not None or access.enforced()):
             reason = ("No caller context for a Knowledge Base request." if acc is None else
-                      access.limit_kb_request(acc, path_template, method, query_params, body_data))
+                      access.limit_kb_request(acc, path_template, method, query_params, body_data, tier_key))
             if reason:
                 return self._rejected(tool_def, reason)
 
@@ -282,7 +277,7 @@ class ApiClient:
 
         url = f"{self.base_url}{path}"
         headers = {"Accept": "application/json", **self.extra_headers}
-        api_key = acc.kb_key if (is_kb and acc is not None) else self.api_key
+        api_key = tier_key if (is_kb and acc is not None) else self.api_key
         if api_key and self.auth_header_name:
             value = f"{self.auth_header_value_prefix}{api_key}" if self.auth_header_value_prefix else api_key
             headers[self.auth_header_name] = value

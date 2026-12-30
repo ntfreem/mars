@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import mars.context as context_mod  # noqa: E402
 from mars import AgentConfig, MarsAgent  # noqa: E402
 from mars.api_client import ApiClient  # noqa: E402
-from mars.context import ConversationContext  # noqa: E402
+from tests.cardano_setup import cardano_context  # noqa: E402
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ def clock(monkeypatch):
 
 
 def test_idle_session_expires(clock):
-    ctx = ConversationContext(session_ttl_seconds=60)
+    ctx = cardano_context(session_ttl_seconds=60)
     ctx.add_user_message("a", "show me epoch 500")
     clock[0] += 61
     assert not ctx.has_session("a")
@@ -37,7 +37,7 @@ def test_idle_session_expires(clock):
 
 
 def test_active_session_is_kept(clock):
-    ctx = ConversationContext(session_ttl_seconds=60)
+    ctx = cardano_context(session_ttl_seconds=60)
     ctx.add_user_message("a", "one")
     clock[0] += 50
     ctx.add_user_message("a", "two")                    # activity resets the clock
@@ -46,7 +46,7 @@ def test_active_session_is_kept(clock):
 
 
 def test_expired_sessions_are_freed_when_a_new_one_starts(clock):
-    ctx = ConversationContext(session_ttl_seconds=60)
+    ctx = cardano_context(session_ttl_seconds=60)
     ctx.add_user_message("a", "x")
     ctx.add_user_message("b", "x")
     clock[0] += 61
@@ -55,7 +55,7 @@ def test_expired_sessions_are_freed_when_a_new_one_starts(clock):
 
 
 def test_session_limit_drops_the_least_recently_active(clock):
-    ctx = ConversationContext(max_sessions=3)
+    ctx = cardano_context(max_sessions=3)
     for sid in ("s1", "s2", "s3"):
         ctx.add_user_message(sid, "x")
         clock[0] += 1
@@ -66,7 +66,7 @@ def test_session_limit_drops_the_least_recently_active(clock):
 
 
 def test_zero_means_no_limit(clock):
-    ctx = ConversationContext(session_ttl_seconds=0, max_sessions=0)
+    ctx = cardano_context(session_ttl_seconds=0, max_sessions=0)
     for i in range(50):
         ctx.add_user_message(f"s{i}", "x")
     clock[0] += 10 ** 9
