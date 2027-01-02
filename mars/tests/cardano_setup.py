@@ -9,7 +9,7 @@ from pathlib import Path
 from mars.config_file import load_config
 
 CARDANO = Path(__file__).resolve().parents[1] / "config" / "cardano.yaml"
-_ENV = {"GRIDSCAN_API_KEY": "", "BRIDGEBOT_KB_URL": "http://kb.invalid"}
+_ENV = {"GRIDSCAN_API_KEY": "test-gs-key", "BRIDGEBOT_KB_URL": "http://kb.invalid"}
 
 
 def _load(env=None):

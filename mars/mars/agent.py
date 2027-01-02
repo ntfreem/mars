@@ -309,12 +309,18 @@ class MarsAgent:
 
     # ---- The APIs of this request: the server's, or its workspace's set (spec 002) ----
 
+    def _usable(self, api_id: str, ws=None) -> bool:
+        """False for a ready-made API without a server key, unless this request's workspace sent its own key."""
+        if not self._registry.needs_workspace_key(api_id):
+            return True
+        return ws is not None and api_id in ws.key_clients
+
     def _known_api_ids(self) -> list[str]:
         """The configured APIs, or with a workspace set the set's ready-made APIs and its own."""
         ws = workspace_apis.current.get()
         if ws is None:
-            return self._registry.api_ids
-        return [a for a in self._registry.api_ids if a in ws.ready_made] + ws.own_ids()
+            return [a for a in self._registry.api_ids if self._usable(a)]
+        return [a for a in self._registry.api_ids if a in ws.ready_made and self._usable(a, ws)] + ws.own_ids()
 
     def _registration(self, api_id: str):
         ws = workspace_apis.current.get()
@@ -328,6 +334,8 @@ class MarsAgent:
                 return ws.tools(api_id)
             if api_id not in ws.ready_made:
                 return []
+        if not self._usable(api_id, ws):
+            return []
         return self._registry.get_tools(api_id)
 
     def _tool_def(self, tool_name: str):
@@ -338,8 +346,9 @@ class MarsAgent:
             if own:
                 return own
             tdef = self._tool_map.get(tool_name)
-            return tdef if tdef and tdef.get("_api_id") in ws.ready_made else None
-        return self._tool_map.get(tool_name)
+            return tdef if tdef and tdef.get("_api_id") in ws.ready_made and self._usable(tdef["_api_id"], ws) else None
+        tdef = self._tool_map.get(tool_name)
+        return tdef if tdef and self._usable(tdef.get("_api_id") or "") else None
 
     # ---- Routing (spec 001, section 4) ----
 
@@ -356,7 +365,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         """The APIs routing chooses from: loaded, allowed for the caller, and not a companion of another such
         API (a companion comes along with its API)."""
         ws = workspace_apis.current.get()
-        loaded = self._registry.loaded_api_ids()
+        loaded = [a for a in self._registry.loaded_api_ids() if self._usable(a, ws)]
         if ws is not None:
             loaded = [a for a in loaded if a in ws.ready_made] + ws.own_ids()
         allowed = [a for a in loaded if acc is None or a in acc.apis]
@@ -595,6 +604,11 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         ws = workspace_apis.current.get()
         client = ws.client_for(api_id) if ws else None
         if client is None and not (ws and api_id in ws.own):
+            if not self._usable(api_id, ws):                 # never called without a key
+                payload = {"error": True, "message": f"The {api_id} API needs this workspace's own key; this server "
+                                                     f"has none, so {tool_name} can't be called."}
+                call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False, "api_id": api_id}
+                return json.dumps(payload), payload, call
             resolved = self._registry.resolve_tool(tool_name)
             client = resolved[0] if resolved else self._registry.get_client(api_id)
         if client is None:

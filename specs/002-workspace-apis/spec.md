@@ -34,6 +34,23 @@ BridgeBot's deployment and lets each BridgeBot workspace add its own APIs.
 | `DELETE /api/workspaces/{workspace}/apis` | Forgets the set. |
 | `POST /api/openapi/preview` | `{base_url, openapi}` returns the operations: id, method, path, summary, and whether it is usable (GET only). Uses the same fetch rules as section 2. Stores nothing. |
 
+**A ready-made API without a server key** (amendment, 2 Jan 2027).
+- **Loading:** when the only settings a ready-made API is missing are in its key (`auth.key`, for example Gridscan's
+  `GRIDSCAN_API_KEY`), MARS loads it anyway: it fetches its description and builds its tools, but has no key to call it
+  with. Any other missing setting still leaves it unavailable, as do APIs with `key_by_tier` or an access policy (the
+  Knowledge Base).
+- **Who may use it:** only a workspace whose set sends its own key for it. For that workspace it is offered, routed to
+  and called with that key, in chats and in direct calls (`/api/tools/{tool}/call` with `X-Workspace-Id`).
+- **Everyone else:** other workspaces, requests without a set, and direct calls without a workspace key never have it
+  offered or called; a direct call is `403`, and a tool call in a chat gets an error result. It is never called without
+  a key.
+- **Direct calls and workspace keys:** a direct call for a workspace whose set holds its own key for a ready-made API now
+  uses that key, for every such API, as chats already do.
+- **Status:** `/api/status` lists it under `apis` with its tools and `"needs_workspace_key": true`, not under
+  `unavailable`. Deep status doesn't run its `auth_check` (there's no server key to check).
+- **PUT answer:** in a set with the workspace's key it is under `loaded`; without one, under `unavailable` with the reason
+  "needs this workspace's own key (GRIDSCAN_API_KEY is not set on this server)".
+
 **Versions.**
 - `POST /api/chat` takes an optional `workspace_apis_version`.
 - If the workspace's stored version is different, or there's none, MARS answers `409
@@ -87,6 +104,10 @@ These rules apply to a workspace's own APIs only. Ready-made APIs are the operat
 - **Isolation:** workspace A's APIs are never candidates, tools or `use_more_apis` choices for B, or for requests without a
   workspace. A ready-made API not in A's set is never offered or called for A, even by a direct tool request in the chat.
   A's own Gridscan key is used only for A.
+- **Without a server key** (amendment): Gridscan with `GRIDSCAN_API_KEY` unset loads with no key; a workspace with its own
+  key gets it in chats and direct calls, with that key; a workspace without one, a request without a set, and a direct
+  call without a workspace key never get it, and nothing is sent without a key. Status shows `needs_workspace_key`, and
+  the PUT answer says which workspaces lack the key. A missing base URL setting still leaves an API unavailable.
 - **Versions:** a chat with an unknown version gets `409` and no model call. After PUT it works.
 - **Safety:**
   - `http://` is refused.

@@ -77,7 +77,7 @@ The Cardano config's variables:
 
 | Variable | Required | Default | Used for |
 |---|---|---|---|
-| `GRIDSCAN_API_KEY` | yes (in practice) | — | Gridscan; left out (and listed as unavailable) when unset |
+| `GRIDSCAN_API_KEY` | yes (in practice) | — | Gridscan's server key. Unset: Gridscan loads without a key and is used only by workspaces that send their own (status shows `needs_workspace_key`) |
 | `GRIDSCAN_BASE_URL` | no | `https://ada.api.gridscan.io` | Gridscan |
 | `BRIDGEBOT_KB_URL`, `BRIDGEBOT_KB_API_KEY` | no | — | the knowledge base (`bridgebot_kb`); left out when the URL is unset. Without `MARS_CONFIG`: `CARDANO_KB_BASE_URL`, `CARDANO_KB_API_KEY` |
 | `BRIDGEBOT_KB_API_KEY_PUBLIC`, `BRIDGEBOT_KB_API_KEY_FULL` | with a callers file | — | the knowledge base keys for public-tier and full-tier callers |

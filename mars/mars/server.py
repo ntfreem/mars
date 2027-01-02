@@ -436,6 +436,8 @@ async def status(request: Request, deep: bool = False):
         if not entry:
             continue
         info = {"name": entry.registration.name, "tools": len(entry.tools), "healthy": entry.healthy}
+        if entry.registration.workspace_key_only:
+            info["needs_workspace_key"] = True
         if entry.client and hasattr(entry.client, "circuit_breaker"):
             info["circuit_breaker"] = entry.client.circuit_breaker.get_status().get("state")
         total += len(entry.tools)
@@ -461,7 +463,9 @@ async def status(request: Request, deep: bool = False):
                 info["reachable"] = check.get("status") == "ok"
                 info["reachability_ms"] = int((time.monotonic() - t0) * 1000)
                 reg = _agent.registry.registration(api_id)
-                if reg and reg.auth_check:
+                if reg and reg.auth_check and reg.workspace_key_only:
+                    info["auth"] = {"ok": None, "detail": "no server key: only workspaces' own keys are used"}
+                elif reg and reg.auth_check:
                     client, tool_def = _tool(f"{api_id}_{reg.auth_check}")
                     r = (await client.call_tool(tool_def, {}) if client else
                          {"success": False, "status_code": 0, "data": f"no {reg.auth_check} tool"})
@@ -565,6 +569,13 @@ async def call_tool(tool_name: str, req: ToolCallRequest, request: Request):
     acc = access.access_for(caller, _workspace(request)) if caller else None
     if acc is not None and api_id not in acc.apis:
         raise HTTPException(403, f"This key may not use the {api_id} API")
+    # The workspace's own key for this API, if its set holds one (spec 002 amendment); never a call without a key.
+    ws = _workspaces.get(_workspace(request)) if caller and _workspace(request) else None
+    ws_client = ws.key_clients.get(api_id) if ws else None
+    if ws_client is not None:
+        client = ws_client
+    elif reg.workspace_key_only:
+        raise HTTPException(403, f"The {api_id} API needs this workspace's own key; this server has none")
     unknown = sorted(set(req.arguments) - set(tool_def.get("_params_map") or {}))
     if unknown:
         raise HTTPException(422, f"Unknown argument(s) for {tool_name}: {', '.join(unknown)}")

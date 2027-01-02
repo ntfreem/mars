@@ -579,7 +579,11 @@ def summary(ws: WorkspaceSet, registry) -> dict:
     gone = registry.unavailable
     for api_id in ws.ready_made:
         tools = registry.get_tools(api_id)
-        if tools:
+        reg = registry.registration(api_id)
+        if tools and reg is not None and reg.workspace_key_only and api_id not in ws.key_clients:
+            unavailable[api_id] = (f"needs this workspace's own key ({reg.workspace_key_only} is not set on this "
+                                   "server)")
+        elif tools:
             loaded[api_id] = len(tools)
         else:
             unavailable[api_id] = (gone.get(api_id) or {}).get("reason") or "not loaded on this server"
