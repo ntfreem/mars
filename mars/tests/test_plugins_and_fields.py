@@ -257,7 +257,7 @@ def test_deep_status_checks_credentials_with_the_configured_operation(server):
     _, c, tickets = server
     st = c.get("/api/status?deep=true", headers=H).json()
     assert st["apis"]["tickets"]["auth"]["ok"] is True and ("tickets_whoami", {}) in tickets.calls
-    assert "auth" not in st["apis"]["handbook"]                    # no auth_check configured
+    assert st["apis"]["handbook"]["auth"]["ok"] is None            # no auth_check configured: nothing checked
 
 
 def test_identify_finds_nothing_without_a_plugin(server):
