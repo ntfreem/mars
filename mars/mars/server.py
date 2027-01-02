@@ -472,31 +472,50 @@ async def status(request: Request, deep: bool = False):
     if deep:
         caller = _caller(request)
         acc = access.access_for(caller, _workspace(request)) if caller else None
+        # For a workspace (spec 002 amendment): each API of its set, checked with the workspace's own key.
+        ws = _request_set(request)
         token = access.current.set(acc) if acc else None
+        ws_token = workspace_apis.current.set(ws)
         try:
             for api_id, info in out["apis"].items():
                 t0 = time.monotonic()
                 check = await _agent.registry.health_check(api_id)
                 info["reachable"] = check.get("status") == "ok"
                 info["reachability_ms"] = int((time.monotonic() - t0) * 1000)
-                reg = _agent.registry.registration(api_id)
-                if reg and reg.auth_check and reg.workspace_key_only:
-                    info["auth"] = {"ok": None, "detail": "no server key: only workspaces' own keys are used"}
-                elif reg and reg.auth_check:
-                    client, tool_def = _tool(f"{api_id}_{reg.auth_check}")
-                    r = (await client.call_tool(tool_def, {}) if client else
-                         {"success": False, "status_code": 0, "data": f"no {reg.auth_check} tool"})
-                    data = r.get("data") if isinstance(r.get("data"), dict) else {}
-                    info["auth"] = {"ok": bool(r.get("success")), "status_code": r.get("status_code"),
-                                    "duration_ms": r.get("duration_ms"),
-                                    "detail": None if r.get("success") else str(r.get("data"))[:200]}
-                    if reg.access == access.WORKSPACE_KNOWLEDGE:
-                        info["auth"]["knowledge_classes"] = data.get("your_data_classes")
+                info["auth"] = await _auth_check(api_id, ws)
         finally:
             if token is not None:
                 access.current.reset(token)
+            workspace_apis.current.reset(ws_token)
     return out
 
+
+
+async def _auth_check(api_id: str, ws) -> dict | None:
+    """The key check of an API for deep status: {ok, status_code, duration_ms, detail}, or ok None with the
+    reason there is nothing to check. For a workspace, only its set's APIs, with its own keys; never the server's."""
+    reg = _agent.registry.registration(api_id)
+    if reg is None:
+        return None
+    if ws is not None and api_id not in ws.ready_made:
+        return {"ok": None, "in_set": False, "detail": "not one of this workspace's APIs"}
+    keyed = _agent.registry.takes_key(api_id)
+    client = _agent.client_for(api_id, ws)
+    if client is None:
+        why = ((ws.key_problems.get(api_id) if ws else None) or
+               ("needs this workspace's own key" if ws else "no server key: only workspaces' own keys are used"))
+        return {"ok": False, "status_code": None, "duration_ms": 0, "detail": why}
+    tool_def = workspace_apis.auth_check_tool(_agent.registry.get_api(api_id))
+    if tool_def is None:
+        return ({"ok": None, "detail": "no key check configured for this API"} if keyed else
+                {"ok": None, "needed": False, "detail": "no key needed"})
+    r = await client.call_tool(tool_def, {})
+    data = r.get("data") if isinstance(r.get("data"), dict) else {}
+    out = {"ok": bool(r.get("success")), "status_code": r.get("status_code"), "duration_ms": r.get("duration_ms"),
+           "detail": None if r.get("success") else str(r.get("data"))[:200]}
+    if reg.access == access.WORKSPACE_KNOWLEDGE:
+        out["knowledge_classes"] = data.get("your_data_classes")
+    return out
 
 def entry_tools(api_id: str) -> list:
     entry = _agent.registry.get_api(api_id)

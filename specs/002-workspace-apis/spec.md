@@ -57,6 +57,11 @@ BridgeBot's deployment and lets each BridgeBot workspace add its own APIs.
 - **PUT answer:** each ready-made API of the set is under `loaded`, or under `unavailable` with the reason: "needs this
   workspace's own key", "this workspace's key was refused (HTTP 401)" or "this workspace's key couldn't be checked
   (…)".
+- **Deep status for a workspace** (`/api/status?deep=true` with `X-Workspace-Id`): each API's `auth` is checked for that
+  workspace, with its own key, never the server's. `auth` is `{ok, status_code, duration_ms, detail}`, or `ok: null`
+  with the reason nothing was checked: `{"in_set": false}` (not one of its APIs), `{"needed": false}` (no key needed),
+  or no `auth_check` configured. A key it lacks, or one that was refused, is `ok: false` with the reason. With no set
+  held, a managing caller gets `409`, as for direct calls. Without a workspace, the server's keys are checked as before.
 - **Requests without a workspace** (MARS on its own, or callers that don't send sets) use the configured APIs with the
   server's keys, as before.
 - **No server key:** a ready-made API missing only its key (`auth.key`, such as `GRIDSCAN_API_KEY`) still loads, for

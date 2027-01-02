@@ -561,6 +561,27 @@ def test_workspaces_are_independent_and_a_fixed_key_becomes_available(checked, m
     assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H()).status_code == 200
 
 
+def test_deep_status_checks_each_api_of_the_set_with_the_workspaces_own_key(checked, monkeypatch):
+    """Spec 002 amendment: for a workspace, deep status checks its set's APIs with its own keys, never the server's."""
+    srv, c, sent = checked
+    put(c, ready=[{"id": "gridscan", "key": GOOD}, "midnight"], apis=[])
+    put(c, ws=WS2, ready=[{"id": "gridscan", "key": BAD}], apis=[])
+    sent.clear()
+    st = c.get("/api/status?deep=true", headers=H()).json()["apis"]
+    assert st["gridscan"]["auth"]["ok"] is True and sent == [(GOOD, "https://ada.api.gridscan.io/blocks/latest")]
+    assert st["midnight"]["auth"] == {"ok": None, "needed": False, "detail": "no key needed"}
+    st2 = c.get("/api/status?deep=true", headers=H(ws=WS2)).json()["apis"]
+    assert st2["gridscan"]["auth"]["ok"] is False and "refused (HTTP 401)" in st2["gridscan"]["auth"]["detail"]
+    assert st2["midnight"]["auth"]["in_set"] is False
+    assert len(sent) == 1 and srv._agent.registry.get_client("gridscan").calls == []   # no call with any other key
+
+
+def test_deep_status_without_the_workspaces_set_is_409(server):
+    _, c = server
+    assert c.get("/api/status?deep=true", headers=H()).status_code == 409
+    assert c.get("/api/status", headers=H()).status_code == 200          # the plain status needs no set
+
+
 def test_a_workspace_knowledge_base_key_keeps_the_workspace_limits(server, monkeypatch):
     """BridgeBot gives each workspace its own Knowledge Base key. MARS sends it, and still pins every request
     to the caller's workspace, whatever the model asks for."""
