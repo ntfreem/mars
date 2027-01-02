@@ -161,12 +161,29 @@ def _tier_key(api_id: str, tier: str) -> str:
 
 
 def _knowledge_tool(operation: str):
-    """(client, tool_def) for an operation of the first knowledge API that has it, or (None, None)."""
+    """(client, tool_def) for an operation of the first knowledge API that has it, or (None, None). For a
+    request of a workspace with a set, only with the workspace's own key (spec 002 amendment)."""
+    ws = workspace_apis.current.get()
     for api_id in _knowledge_apis():
         client, tool_def = _tool(f"{api_id}_{operation}")
+        if client and ws is not None:
+            client = _agent.client_for(api_id, ws)
         if client:
             return client, tool_def
     return None, None
+
+
+def _request_set(request: Request):
+    """The workspace set a request must keep to: the one held for its X-Workspace-Id. When the caller manages
+    that workspace's sets and none is held (MARS restarted), 409 workspace_apis_outdated: the caller sends the
+    set and retries, so nothing is done for a workspace with the server's APIs and keys (spec 002 amendment)."""
+    caller, workspace = _caller(request), _workspace(request)
+    if caller is None or not workspace:
+        return None
+    ws = _workspaces.get(workspace)
+    if ws is None and caller.manage_workspace_apis and caller.allows_workspace(workspace):
+        raise HTTPException(409, "workspace_apis_outdated")
+    return ws
 
 
 @app.on_event("shutdown")
@@ -569,13 +586,14 @@ async def call_tool(tool_name: str, req: ToolCallRequest, request: Request):
     acc = access.access_for(caller, _workspace(request)) if caller else None
     if acc is not None and api_id not in acc.apis:
         raise HTTPException(403, f"This key may not use the {api_id} API")
-    # The workspace's own key for this API, if its set holds one (spec 002 amendment); never a call without a key.
-    ws = _workspaces.get(_workspace(request)) if caller and _workspace(request) else None
-    ws_client = ws.key_clients.get(api_id) if ws else None
-    if ws_client is not None:
-        client = ws_client
-    elif ws is not None and api_id in ws.key_problems:
-        raise HTTPException(403, f"The {api_id} API isn't available to this workspace: {ws.key_problems[api_id]}")
+    # A workspace's request keeps to its set and its own keys (spec 002 amendment); never a call without a key.
+    ws = _request_set(request)
+    if ws is not None:
+        client = _agent.client_for(api_id, ws)
+        if client is None:
+            why = ws.key_problems.get(api_id) or (
+                "needs this workspace's own key" if api_id in ws.ready_made else "not one of this workspace's APIs")
+            raise HTTPException(403, f"The {api_id} API isn't available to this workspace: {why}")
     elif reg.workspace_key_only:
         raise HTTPException(403, f"The {api_id} API needs this workspace's own key; this server has none")
     unknown = sorted(set(req.arguments) - set(tool_def.get("_params_map") or {}))
@@ -611,12 +629,14 @@ async def identify(req: IdentifyRequest, request: Request):
     if not _agent._initialized:
         await _agent.initialize()
     acc = access.access_for(caller, _workspace(request)) if caller else None
+    ws_token = workspace_apis.current.set(_request_set(request))    # hash lookups with the workspace's own key
     token = access.current.set(acc) if acc is not None else None
     try:
         found = await _agent.identify(req.text, probe=req.lookup)
     finally:
         if token is not None:
             access.current.reset(token)
+        workspace_apis.current.reset(ws_token)
     return {"identifiers": [i.to_dict() for i in found]}
 
 
@@ -632,12 +652,14 @@ async def evidence(req: EvidenceRequest, request: Request):
         raise HTTPException(422, f"Unknown group(s): {', '.join(bad)}; use {', '.join(EVIDENCE_GROUPS)}")
     if not _agent._initialized:
         await _agent.initialize()
-    client, tool_def = _knowledge_tool("searchHybrid")
-    if not client:
-        raise HTTPException(503, "The Knowledge Base is not loaded")
-    started = time.monotonic()
+    ws_token = workspace_apis.current.set(_request_set(request))    # the workspace's own Knowledge Base key
     token = access.current.set(acc)
     try:
+        client, tool_def = _knowledge_tool("searchHybrid")
+        if not client:
+            raise HTTPException(503, "The Knowledge Base is not loaded for this workspace")
+        started = time.monotonic()
+
         async def one(group):
             filters = {}
             if group:
@@ -650,6 +672,7 @@ async def evidence(req: EvidenceRequest, request: Request):
         available = await _knowledge_available(acc)
     finally:
         access.current.reset(token)
+        workspace_apis.current.reset(ws_token)
     out_groups, errors = {}, {}
     for g, r in zip(groups, results):
         name = g or "all"
@@ -671,15 +694,17 @@ async def evidence_entries(req: EntriesRequest, request: Request):
     acc = _evidence_access(request)
     if not _agent._initialized:
         await _agent.initialize()
-    client, tool_def = _knowledge_tool("getEntry")
-    if not client:
-        raise HTTPException(503, "The Knowledge Base is not loaded")
+    ws_token = workspace_apis.current.set(_request_set(request))    # the workspace's own Knowledge Base key
     token = access.current.set(acc)
     try:
+        client, tool_def = _knowledge_tool("getEntry")
+        if not client:
+            raise HTTPException(503, "The Knowledge Base is not loaded for this workspace")
         results = await asyncio.gather(*(client.call_tool(tool_def, {"entry_id": e, "fields": "identifiers,metadata,content,provenance"})
                                          for e in dict.fromkeys(req.entry_ids)))
     finally:
         access.current.reset(token)
+        workspace_apis.current.reset(ws_token)
     entries, missing = [], []
     for e, r in zip(dict.fromkeys(req.entry_ids), results):
         data = r.get("data")

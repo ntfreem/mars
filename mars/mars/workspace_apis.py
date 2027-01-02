@@ -632,9 +632,8 @@ def summary(ws: WorkspaceSet, registry) -> dict:
         reg = registry.registration(api_id)
         if tools and api_id in ws.key_problems:
             unavailable[api_id] = ws.key_problems[api_id]
-        elif tools and reg is not None and reg.workspace_key_only and api_id not in ws.key_clients:
-            unavailable[api_id] = (f"needs this workspace's own key ({reg.workspace_key_only} is not set on this "
-                                   "server)")
+        elif tools and registry.takes_key(api_id) and api_id not in ws.key_clients:
+            unavailable[api_id] = "needs this workspace's own key"
         elif tools:
             loaded[api_id] = len(tools)
         else:

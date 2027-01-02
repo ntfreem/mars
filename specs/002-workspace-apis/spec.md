@@ -34,28 +34,35 @@ BridgeBot's deployment and lets each BridgeBot workspace add its own APIs.
 | `DELETE /api/workspaces/{workspace}/apis` | Forgets the set. |
 | `POST /api/openapi/preview` | `{base_url, openapi}` returns the operations: id, method, path, summary, and whether it is usable (GET only). Uses the same fetch rules as section 2. Stores nothing. |
 
-**A ready-made API without a server key** (amendment, 2 Jan 2027).
-- **Loading:** when the only settings a ready-made API is missing are in its key (`auth.key`, for example Gridscan's
-  `GRIDSCAN_API_KEY`), MARS loads it anyway: it fetches its description and builds its tools, but has no key to call it
-  with. Any other missing setting still leaves it unavailable, as do APIs with `key_by_tier` or an access policy (the
-  Knowledge Base).
-- **Who may use it:** only a workspace whose set sends its own key for it. For that workspace it is offered, routed to
-  and called with that key, in chats and in direct calls (`/api/tools/{tool}/call` with `X-Workspace-Id`).
-- **Everyone else:** other workspaces, requests without a set, and direct calls without a workspace key never have it
-  offered or called; a direct call is `403`, and a tool call in a chat gets an error result. It is never called without
-  a key.
-- **Direct calls and workspace keys:** a direct call for a workspace whose set holds its own key for a ready-made API now
-  uses that key, for every such API, as chats already do.
+**Each workspace on its own** (amendment, 2 Jan 2027). No API, key or integration is shared between workspaces.
+- **A request for a workspace** (`X-Workspace-Id`, from a caller that sends that workspace's sets) keeps to its set,
+  in chats, direct calls (`/api/tools/{tool}/call`), `/api/identify` (hash lookups) and `/api/evidence` (and
+  `/entries`):
+  - its own APIs, with the keys it gave them;
+  - a ready-made API only if it is in its set;
+  - a ready-made API that takes a key (an auth header or key tiers: Gridscan, the Knowledge Base) only with the
+    workspace's own key, never the server's key;
+  - a free ready-made API (no key, such as Midnight) only if it is in its set.
+
+  Anything else is never offered, routed to or called for that workspace: a direct call is `403` naming the reason,
+  evidence is `503`, and a tool call in a chat gets an error result.
+- **No set held:** when such a caller's set for the workspace isn't held (MARS restarted), a direct call, identify or
+  evidence request is `409 {"detail": "workspace_apis_outdated"}`, as chats already are. The caller sends the set and
+  retries, so nothing runs for a workspace with the server's APIs and keys meanwhile.
 - **Each workspace's key is checked** when its set arrives: one call to the API's health `auth_check` with that key
   (Gridscan: the latest block). A key that is refused (`401`/`403`), or can't be checked (another error or no answer
-  within 15 seconds), isn't used: the API is unavailable to that workspace, in chats and direct calls, with no fallback
-  to the server's key, until a later set brings a key that passes. The PUT answer gives the reason ("this workspace's
-  key was refused (HTTP 401)"). Workspaces are independent: one workspace's key never affects another's. APIs with an
-  access policy (the Knowledge Base, whose keys the caller issues) aren't checked, nor APIs without an `auth_check`.
-- **Status:** `/api/status` lists it under `apis` with its tools and `"needs_workspace_key": true`, not under
-  `unavailable`. Deep status doesn't run its `auth_check` (there's no server key to check).
-- **PUT answer:** in a set with the workspace's key it is under `loaded`; without one, under `unavailable` with the reason
-  "needs this workspace's own key (GRIDSCAN_API_KEY is not set on this server)".
+  within 15 seconds), isn't used, so the API is unavailable to that workspace until a later set brings a key that
+  passes. APIs with an access policy (the Knowledge Base, whose keys the caller issues) aren't checked, nor APIs
+  without an `auth_check`.
+- **PUT answer:** each ready-made API of the set is under `loaded`, or under `unavailable` with the reason: "needs this
+  workspace's own key", "this workspace's key was refused (HTTP 401)" or "this workspace's key couldn't be checked
+  (…)".
+- **Requests without a workspace** (MARS on its own, or callers that don't send sets) use the configured APIs with the
+  server's keys, as before.
+- **No server key:** a ready-made API missing only its key (`auth.key`, such as `GRIDSCAN_API_KEY`) still loads, for
+  workspaces that send their own; requests without a workspace never get it. Any other missing setting still leaves
+  an API unavailable, as do APIs with `key_by_tier` or an access policy. `/api/status` lists it under `apis` with
+  `"needs_workspace_key": true`, and deep status doesn't run its `auth_check`.
 
 **Versions.**
 - `POST /api/chat` takes an optional `workspace_apis_version`.
@@ -110,13 +117,15 @@ These rules apply to a workspace's own APIs only. Ready-made APIs are the operat
 - **Isolation:** workspace A's APIs are never candidates, tools or `use_more_apis` choices for B, or for requests without a
   workspace. A ready-made API not in A's set is never offered or called for A, even by a direct tool request in the chat.
   A's own Gridscan key is used only for A.
-- **Without a server key** (amendment): Gridscan with `GRIDSCAN_API_KEY` unset loads with no key; a workspace with its own
-  key gets it in chats and direct calls, with that key; a workspace without one, a request without a set, and a direct
-  call without a workspace key never get it, and nothing is sent without a key. Status shows `needs_workspace_key`, and
-  the PUT answer says which workspaces lack the key. A missing base URL setting still leaves an API unavailable.
-- **Key check** (amendment): a key that passes is used; a refused key, or one that can't be checked, leaves the API
-  unavailable to that workspace with the reason, with no call using the server's key; another workspace with a good key
-  is unaffected; a later set with a good key makes it available.
+- **Each workspace on its own** (amendment):
+  - Gridscan is used only with the workspace's own key that passed the check, even when the server has a key. A
+    refused key, or one that can't be checked, leaves it unavailable with the reason. Another workspace with a good key
+    is unaffected, and a later set with a good key makes it available.
+  - A free API (Midnight) is used only by workspaces that added it.
+  - Evidence uses the workspace's own Knowledge Base key, and is `503` for a workspace without the Knowledge Base.
+  - With no set held, a direct call, identify or evidence request is `409`.
+  - Gridscan with `GRIDSCAN_API_KEY` unset loads with no key. Status shows `needs_workspace_key`, and requests without
+    a workspace never get it. A missing base URL setting still leaves an API unavailable.
 - **Versions:** a chat with an unknown version gets `409` and no model call. After PUT it works.
 - **Safety:**
   - `http://` is refused.
