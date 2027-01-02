@@ -310,7 +310,10 @@ class MarsAgent:
     # ---- The APIs of this request: the server's, or its workspace's set (spec 002) ----
 
     def _usable(self, api_id: str, ws=None) -> bool:
-        """False for a ready-made API without a server key, unless this request's workspace sent its own key."""
+        """False for a ready-made API without a server key, unless this request's workspace sent its own key;
+        and for one whose workspace key was refused or couldn't be checked (no fallback to the server's key)."""
+        if ws is not None and api_id in ws.key_problems:
+            return False
         if not self._registry.needs_workspace_key(api_id):
             return True
         return ws is not None and api_id in ws.key_clients

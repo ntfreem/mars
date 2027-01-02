@@ -455,6 +455,65 @@ def test_a_direct_call_uses_the_workspaces_key_when_it_has_one(server, monkeypat
     assert srv._agent.registry.get_client("gridscan").calls == ["gridscan_getTip"]   # WS2 has no key: the server's
 
 
+# --- each workspace's key is checked; unavailable until it passes (spec 002 amendment) ---------------
+
+GOOD, BAD, DOWN = "gs-good-key", "gs-refused-key", "gs-unchecked-key"
+
+
+@pytest.fixture
+def checked(server, monkeypatch):
+    """Gridscan with its auth_check operation; the fake upstream refuses BAD and fails for DOWN."""
+    srv, c = server
+    check_op = srv._agent.registry.registration("gridscan").auth_check
+    tip, block = _tool("gridscan", "getTip", "/tip"), {**_tool("gridscan", check_op, "/blocks/latest"),
+                                                       "name": "gridscan_block_latest"}
+    srv._agent.add_api("gridscan", [tip, block], FakeClient("gridscan"))
+    sent = []
+
+    async def fake_send(self, method, url, params, headers, body):
+        key = headers.get("x-project-id")
+        sent.append((key, url))
+        code = {BAD: 401, DOWN: 503}.get(key, 200)
+        return httpx.Response(code, json={"tip": 1} if code == 200 else {"detail": "no"},
+                              request=httpx.Request(method, url))
+    monkeypatch.setattr(wa.ApiClient, "_send", fake_send)
+    return srv, c, sent
+
+
+def test_a_workspace_key_that_passes_the_check_is_used(checked, monkeypatch):
+    srv, c, sent = checked
+    r = put(c, ready=[{"id": "gridscan", "key": GOOD}], apis=[]).json()
+    assert r["loaded"] == {"gridscan": 2} and r["unavailable"] == {}
+    assert sent == [(GOOD, "https://ada.api.gridscan.io/blocks/latest")]      # one small check call
+
+
+@pytest.mark.parametrize("key, reason", [(BAD, "this workspace's key was refused (HTTP 401)"),
+                                         (DOWN, "this workspace's key couldn't be checked (HTTP 503)")])
+def test_a_key_that_fails_the_check_leaves_the_api_unavailable_with_no_fallback(checked, monkeypatch, key, reason):
+    srv, c, sent = checked
+    r = put(c, ready=[{"id": "gridscan", "key": key}], apis=[]).json()
+    assert r["unavailable"] == {"gridscan": reason} and r["loaded"] == {}
+    seen = _model(monkeypatch, [_reply('["gridscan"]'), _reply(tool="gridscan_getTip"), _reply("none"), _reply("none")])
+    c.post("/api/chat", json={"message": "what is the current epoch?", "workspace_apis_version": "v1", "api_key": "k"},
+           headers=H())
+    assert not any(t.startswith("gridscan_") for p in seen if p.get("tools") for t in _offered(p))
+    d = c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H())
+    assert d.status_code == 403 and reason in d.json()["detail"]
+    assert len(sent) == 1                                                  # only the check
+    assert srv._agent.registry.get_client("gridscan").calls == []          # never the server's key instead
+
+
+def test_workspaces_are_independent_and_a_fixed_key_becomes_available(checked, monkeypatch):
+    srv, c, sent = checked
+    assert put(c, ready=[{"id": "gridscan", "key": BAD}], apis=[]).json()["unavailable"]
+    assert put(c, ws=WS2, ready=[{"id": "gridscan", "key": GOOD}], apis=[]).json()["loaded"] == {"gridscan": 2}
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H(ws=WS2)).status_code == 200
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H()).status_code == 403
+    assert sent[-1][0] == GOOD                                             # WS2's call, with WS2's key
+    assert put(c, version="v2", ready=[{"id": "gridscan", "key": GOOD}], apis=[]).json()["loaded"] == {"gridscan": 2}
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H()).status_code == 200
+
+
 def test_a_workspace_knowledge_base_key_keeps_the_workspace_limits(server, monkeypatch):
     """BridgeBot gives each workspace its own Knowledge Base key. MARS sends it, and still pins every request
     to the caller's workspace, whatever the model asks for."""

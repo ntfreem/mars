@@ -46,6 +46,12 @@ BridgeBot's deployment and lets each BridgeBot workspace add its own APIs.
   a key.
 - **Direct calls and workspace keys:** a direct call for a workspace whose set holds its own key for a ready-made API now
   uses that key, for every such API, as chats already do.
+- **Each workspace's key is checked** when its set arrives: one call to the API's health `auth_check` with that key
+  (Gridscan: the latest block). A key that is refused (`401`/`403`), or can't be checked (another error or no answer
+  within 15 seconds), isn't used: the API is unavailable to that workspace, in chats and direct calls, with no fallback
+  to the server's key, until a later set brings a key that passes. The PUT answer gives the reason ("this workspace's
+  key was refused (HTTP 401)"). Workspaces are independent: one workspace's key never affects another's. APIs with an
+  access policy (the Knowledge Base, whose keys the caller issues) aren't checked, nor APIs without an `auth_check`.
 - **Status:** `/api/status` lists it under `apis` with its tools and `"needs_workspace_key": true`, not under
   `unavailable`. Deep status doesn't run its `auth_check` (there's no server key to check).
 - **PUT answer:** in a set with the workspace's key it is under `loaded`; without one, under `unavailable` with the reason
@@ -108,6 +114,9 @@ These rules apply to a workspace's own APIs only. Ready-made APIs are the operat
   key gets it in chats and direct calls, with that key; a workspace without one, a request without a set, and a direct
   call without a workspace key never get it, and nothing is sent without a key. Status shows `needs_workspace_key`, and
   the PUT answer says which workspaces lack the key. A missing base URL setting still leaves an API unavailable.
+- **Key check** (amendment): a key that passes is used; a refused key, or one that can't be checked, leaves the API
+  unavailable to that workspace with the reason, with no call using the server's key; another workspace with a good key
+  is unaffected; a later set with a good key makes it available.
 - **Versions:** a chat with an unknown version gets `409` and no model call. After PUT it works.
 - **Safety:**
   - `http://` is refused.

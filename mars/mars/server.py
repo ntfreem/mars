@@ -574,6 +574,8 @@ async def call_tool(tool_name: str, req: ToolCallRequest, request: Request):
     ws_client = ws.key_clients.get(api_id) if ws else None
     if ws_client is not None:
         client = ws_client
+    elif ws is not None and api_id in ws.key_problems:
+        raise HTTPException(403, f"The {api_id} API isn't available to this workspace: {ws.key_problems[api_id]}")
     elif reg.workspace_key_only:
         raise HTTPException(403, f"The {api_id} API needs this workspace's own key; this server has none")
     unknown = sorted(set(req.arguments) - set(tool_def.get("_params_map") or {}))

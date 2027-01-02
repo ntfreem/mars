@@ -323,6 +323,7 @@ class WorkspaceSet:
     ready_made: list                                    # config API ids this workspace uses
     own: dict = field(default_factory=dict)             # api_id -> OwnAPI
     key_clients: dict = field(default_factory=dict)     # ready-made api_id -> ApiClient with the workspace's key
+    key_problems: dict = field(default_factory=dict)    # ready-made api_id -> why its workspace key can't be used
 
     def own_ids(self) -> list[str]:
         """Own APIs that loaded."""
@@ -542,6 +543,7 @@ class WorkspaceStore:
                     extra_headers=reg.extra_headers, max_log_entries=max_log_entries,
                     access_policy=reg.access or "",
                     key_by_tier={t: key for t in ("public", "full")} if reg.access else None)
+            await _check_workspace_keys(new, registry)
             old = self._sets.get(workspace)
             self._sets[workspace] = new
         if old:
@@ -573,6 +575,54 @@ def _close_later(old: WorkspaceSet, delay: float = 60.0):
         pass
 
 
+KEY_CHECK_TIMEOUT = 15
+
+
+def auth_check_tool(entry) -> Optional[dict]:
+    """The tool an API's health ``auth_check`` names (by operation id or tool name), or None."""
+    check = entry.registration.auth_check if entry else ""
+    if not check:
+        return None
+    name = f"{entry.registration.api_id}_{check}"
+    return next((t for t in entry.tools if t.get("_operation_id") == check or t.get("name") == name), None)
+
+
+async def _check_workspace_keys(ws: WorkspaceSet, registry) -> None:
+    """Check each workspace key for a ready-made API with an ``auth_check`` (one small call). A key that is
+    refused, or can't be checked, isn't used: that API is unavailable to the workspace, with no fallback to
+    the server's key, until a later set brings a key that passes (spec 002 amendment). APIs with an access
+    policy (the Knowledge Base, whose keys the caller issues) aren't checked."""
+    async def check(api_id, client):
+        entry = registry.get_api(api_id)
+        tool = auth_check_tool(entry)
+        if tool is None or entry.registration.access:
+            return api_id, None
+        try:
+            r = await asyncio.wait_for(client.call_tool(tool, {}), KEY_CHECK_TIMEOUT)
+        except Exception as e:
+            return api_id, f"this workspace's key couldn't be checked ({type(e).__name__})"
+        if r.get("success"):
+            return api_id, None
+        code = r.get("status_code") or 0
+        if code in (401, 403):
+            return api_id, f"this workspace's key was refused (HTTP {code})"
+        return api_id, f"this workspace's key couldn't be checked (HTTP {code})" if code else \
+            "this workspace's key couldn't be checked (no answer)"
+    for api_id, problem in await asyncio.gather(*(check(a, c) for a, c in ws.key_clients.items())):
+        if problem:
+            ws.key_problems[api_id] = problem
+            client = ws.key_clients.pop(api_id)
+            _close_later_client(client)
+            logger.info(f"Workspace {ws.workspace}: {api_id} not used: {problem}")
+
+
+def _close_later_client(client) -> None:
+    try:
+        asyncio.get_running_loop().create_task(client.close())
+    except RuntimeError:
+        pass
+
+
 def summary(ws: WorkspaceSet, registry) -> dict:
     """{version, loaded: {id: tools}, unavailable: {id: reason}} for a set, ready-made APIs included."""
     loaded, unavailable = {}, {}
@@ -580,7 +630,9 @@ def summary(ws: WorkspaceSet, registry) -> dict:
     for api_id in ws.ready_made:
         tools = registry.get_tools(api_id)
         reg = registry.registration(api_id)
-        if tools and reg is not None and reg.workspace_key_only and api_id not in ws.key_clients:
+        if tools and api_id in ws.key_problems:
+            unavailable[api_id] = ws.key_problems[api_id]
+        elif tools and reg is not None and reg.workspace_key_only and api_id not in ws.key_clients:
             unavailable[api_id] = (f"needs this workspace's own key ({reg.workspace_key_only} is not set on this "
                                    "server)")
         elif tools:
