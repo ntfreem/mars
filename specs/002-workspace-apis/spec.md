@@ -34,6 +34,36 @@ BridgeBot's deployment and lets each BridgeBot workspace add its own APIs.
 | `DELETE /api/workspaces/{workspace}/apis` | Forgets the set. |
 | `POST /api/openapi/preview` | `{base_url, openapi}` returns the operations: id, method, path, summary, and whether it is usable (GET only). Uses the same fetch rules as section 2. Stores nothing. |
 
+**Each workspace on its own** (amendment, 2 Jan 2027). No API, key or integration is shared between workspaces.
+- **A request for a workspace** (`X-Workspace-Id`, from a caller that sends that workspace's sets) keeps to its set,
+  in chats, direct calls (`/api/tools/{tool}/call`), `/api/identify` (hash lookups) and `/api/evidence` (and
+  `/entries`):
+  - its own APIs, with the keys it gave them;
+  - a ready-made API only if it is in its set;
+  - a ready-made API that takes a key (an auth header or key tiers: Gridscan, the Knowledge Base) only with the
+    workspace's own key, never the server's key;
+  - a free ready-made API (no key, such as Midnight) only if it is in its set.
+
+  Anything else is never offered, routed to or called for that workspace: a direct call is `403` naming the reason,
+  evidence is `503`, and a tool call in a chat gets an error result.
+- **No set held:** when such a caller's set for the workspace isn't held (MARS restarted), a direct call, identify or
+  evidence request is `409 {"detail": "workspace_apis_outdated"}`, as chats already are. The caller sends the set and
+  retries, so nothing runs for a workspace with the server's APIs and keys meanwhile.
+- **Each workspace's key is checked** when its set arrives: one call to the API's health `auth_check` with that key
+  (Gridscan: the latest block). A key that is refused (`401`/`403`), or can't be checked (another error or no answer
+  within 15 seconds), isn't used, so the API is unavailable to that workspace until a later set brings a key that
+  passes. APIs with an access policy (the Knowledge Base, whose keys the caller issues) aren't checked, nor APIs
+  without an `auth_check`.
+- **PUT answer:** each ready-made API of the set is under `loaded`, or under `unavailable` with the reason: "needs this
+  workspace's own key", "this workspace's key was refused (HTTP 401)" or "this workspace's key couldn't be checked
+  (…)".
+- **Requests without a workspace** (MARS on its own, or callers that don't send sets) use the configured APIs with the
+  server's keys, as before.
+- **No server key:** a ready-made API missing only its key (`auth.key`, such as `GRIDSCAN_API_KEY`) still loads, for
+  workspaces that send their own; requests without a workspace never get it. Any other missing setting still leaves
+  an API unavailable, as do APIs with `key_by_tier` or an access policy. `/api/status` lists it under `apis` with
+  `"needs_workspace_key": true`, and deep status doesn't run its `auth_check`.
+
 **Versions.**
 - `POST /api/chat` takes an optional `workspace_apis_version`.
 - If the workspace's stored version is different, or there's none, MARS answers `409
@@ -87,6 +117,15 @@ These rules apply to a workspace's own APIs only. Ready-made APIs are the operat
 - **Isolation:** workspace A's APIs are never candidates, tools or `use_more_apis` choices for B, or for requests without a
   workspace. A ready-made API not in A's set is never offered or called for A, even by a direct tool request in the chat.
   A's own Gridscan key is used only for A.
+- **Each workspace on its own** (amendment):
+  - Gridscan is used only with the workspace's own key that passed the check, even when the server has a key. A
+    refused key, or one that can't be checked, leaves it unavailable with the reason. Another workspace with a good key
+    is unaffected, and a later set with a good key makes it available.
+  - A free API (Midnight) is used only by workspaces that added it.
+  - Evidence uses the workspace's own Knowledge Base key, and is `503` for a workspace without the Knowledge Base.
+  - With no set held, a direct call, identify or evidence request is `409`.
+  - Gridscan with `GRIDSCAN_API_KEY` unset loads with no key. Status shows `needs_workspace_key`, and requests without
+    a workspace never get it. A missing base URL setting still leaves an API unavailable.
 - **Versions:** a chat with an unknown version gets `409` and no model call. After PUT it works.
 - **Safety:**
   - `http://` is refused.

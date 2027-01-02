@@ -309,12 +309,36 @@ class MarsAgent:
 
     # ---- The APIs of this request: the server's, or its workspace's set (spec 002) ----
 
+    def _usable(self, api_id: str, ws=None) -> bool:
+        """Whether this request may use an API (spec 002 amendment: nothing is shared between workspaces).
+        For a workspace: its own APIs; a ready-made API only if it is in the set, and, if it takes a key, only
+        with the workspace's own key that passed the check (never the server's key). Without a workspace:
+        every loaded API that has a key to call it with."""
+        if ws is None:
+            return not self._registry.needs_workspace_key(api_id)
+        if api_id in ws.own:
+            return True
+        if api_id not in ws.ready_made or api_id in ws.key_problems:
+            return False
+        return api_id in ws.key_clients if self._registry.takes_key(api_id) else True
+
+    def client_for(self, api_id: str, ws=None):
+        """The client this request may call an API with, or None: a workspace's own API's client, a
+        workspace's key client, the server's client for a free ready-made API, or (no workspace) the server's."""
+        if ws is not None and api_id in ws.own:
+            return ws.client_for(api_id)
+        if not self._usable(api_id, ws):
+            return None
+        if ws is not None and api_id in ws.key_clients:
+            return ws.key_clients[api_id]
+        return self._registry.get_client(api_id)
+
     def _known_api_ids(self) -> list[str]:
         """The configured APIs, or with a workspace set the set's ready-made APIs and its own."""
         ws = workspace_apis.current.get()
         if ws is None:
-            return self._registry.api_ids
-        return [a for a in self._registry.api_ids if a in ws.ready_made] + ws.own_ids()
+            return [a for a in self._registry.api_ids if self._usable(a)]
+        return [a for a in self._registry.api_ids if a in ws.ready_made and self._usable(a, ws)] + ws.own_ids()
 
     def _registration(self, api_id: str):
         ws = workspace_apis.current.get()
@@ -328,6 +352,8 @@ class MarsAgent:
                 return ws.tools(api_id)
             if api_id not in ws.ready_made:
                 return []
+        if not self._usable(api_id, ws):
+            return []
         return self._registry.get_tools(api_id)
 
     def _tool_def(self, tool_name: str):
@@ -338,8 +364,9 @@ class MarsAgent:
             if own:
                 return own
             tdef = self._tool_map.get(tool_name)
-            return tdef if tdef and tdef.get("_api_id") in ws.ready_made else None
-        return self._tool_map.get(tool_name)
+            return tdef if tdef and tdef.get("_api_id") in ws.ready_made and self._usable(tdef["_api_id"], ws) else None
+        tdef = self._tool_map.get(tool_name)
+        return tdef if tdef and self._usable(tdef.get("_api_id") or "") else None
 
     # ---- Routing (spec 001, section 4) ----
 
@@ -356,7 +383,7 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
         """The APIs routing chooses from: loaded, allowed for the caller, and not a companion of another such
         API (a companion comes along with its API)."""
         ws = workspace_apis.current.get()
-        loaded = self._registry.loaded_api_ids()
+        loaded = [a for a in self._registry.loaded_api_ids() if self._usable(a, ws)]
         if ws is not None:
             loaded = [a for a in loaded if a in ws.ready_made] + ws.own_ids()
         allowed = [a for a in loaded if acc is None or a in acc.apis]
@@ -593,10 +620,15 @@ together. Reply [] when it needs none of them (a greeting, or a question about y
             call = {"endpoint": tool_name, "status_code": 403, "duration_ms": 0, "success": False, "api_id": api_id}
             return json.dumps(payload), payload, call
         ws = workspace_apis.current.get()
-        client = ws.client_for(api_id) if ws else None
-        if client is None and not (ws and api_id in ws.own):
-            resolved = self._registry.resolve_tool(tool_name)
-            client = resolved[0] if resolved else self._registry.get_client(api_id)
+        if not (ws and api_id in ws.own) and not self._usable(api_id, ws):     # never another's key or no key
+            why = (ws.key_problems.get(api_id) if ws else None) or (
+                "it isn't one of this workspace's APIs, or has no key of this workspace's own" if ws
+                else "this server has no key for it")
+            payload = {"error": True, "message": f"The {api_id} API can't be used here ({why}), so {tool_name} "
+                                                 "can't be called."}
+            call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False, "api_id": api_id}
+            return json.dumps(payload), payload, call
+        client = self.client_for(api_id, ws)
         if client is None:
             payload = {"error": True, "message": f"The {api_id} API is not loaded, so {tool_name} can't be called."}
             call = {"endpoint": tool_name, "status_code": 0, "duration_ms": 0, "success": False, "api_id": api_id}

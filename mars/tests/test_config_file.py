@@ -169,8 +169,9 @@ def test_without_a_config_file_the_old_variables_still_work(old, new, monkeypatc
 def test_cardano_yaml_reports_why_an_api_is_missing(monkeypatch):
     cfg = load_config(CARDANO)
     why = {r.api_id: r.unavailable_reason for r in cfg.api_registrations}
-    assert why == {"gridscan": "not configured: GRIDSCAN_API_KEY not set",
-                   "bridgebot_kb": "not configured: BRIDGEBOT_KB_URL not set", "midnight": ""}
+    assert why == {"gridscan": "", "bridgebot_kb": "not configured: BRIDGEBOT_KB_URL not set", "midnight": ""}
+    # Gridscan without a server key loads for workspaces that send their own (spec 002 amendment).
+    assert {r.api_id: r.workspace_key_only for r in cfg.api_registrations}["gridscan"] == "GRIDSCAN_API_KEY"
 
 
 # --- one path ------------------------------------------------------------------------------------------------
@@ -224,7 +225,8 @@ apis:
     await agent.close()
 
 
-def test_midnight_comes_with_gridscan_when_the_kb_is_off():
+def test_midnight_comes_with_gridscan_when_the_kb_is_off(monkeypatch):
+    monkeypatch.setenv("GRIDSCAN_API_KEY", "server-gs-key")
     agent = MarsAgent(config=AgentConfig(anthropic_api_key="t"))
     agent.add_api("gridscan", [_tool("gridscan", "block_latest")], Client())
     agent.add_api("midnight", [_tool("midnight", "getThawSchedule")], Client())
@@ -249,9 +251,10 @@ def test_analytics_keep_the_page_fields_and_add_each_api():
 
 @pytest.fixture
 def server(monkeypatch, tmp_path):
-    """MARS with only Gridscan and Midnight (the KB switched off), loaded from fakes."""
+    """MARS with only Gridscan (with a server key) and Midnight (the KB switched off), loaded from fakes."""
     import importlib
     import mars.server as srv
+    monkeypatch.setenv("GRIDSCAN_API_KEY", "server-gs-key")
     monkeypatch.delenv("AGENT_CALLERS_FILE", raising=False)
     monkeypatch.delenv("AGENT_API_KEY", raising=False)
     srv = importlib.reload(srv)
@@ -285,3 +288,23 @@ def test_a_direct_tool_call_works_without_the_kb(server):
     r = c.post("/api/tools/gridscan_tx_utxos_api_txs_hash_utxos/call", json={"arguments": {"hash": "ab" * 32}})
     assert r.status_code == 200, r.text
     assert gs.calls == ["gridscan_tx_utxos_api_txs_hash_utxos"]
+
+
+def test_an_api_missing_only_its_key_loads_for_workspace_keys(tmp_path, monkeypatch):
+    """Spec 002 amendment: only the key missing means loaded without one; anything else missing, or an API with
+    key tiers or an access policy, is still unavailable."""
+    cfg = load_config(write(tmp_path, """
+apis:
+  - {id: g, base_url: http://g, openapi: https://g/o.json, auth: {header: x-project-id, key: "${G_KEY}"}}
+  - {id: h, base_url: "${H_URL}", openapi: https://h/o.json, auth: {header: X-Key, key: "${H_KEY}"}}
+  - {id: k, base_url: http://k, openapi: https://k/o.json, access: workspace_knowledge,
+     auth: {header: X-Key, key: "${K_KEY}", key_by_tier: {public: "${K_PUBLIC}"}}}
+"""))
+    g, h, k = cfg.api_registrations
+    assert g.workspace_key_only == "G_KEY" and not g.unavailable_reason and g.api_key == ""
+    assert h.unavailable_reason == "not configured: H_KEY, H_URL not set" and not h.workspace_key_only
+    assert k.unavailable_reason and not k.workspace_key_only
+    monkeypatch.setenv("G_KEY", "server-key")
+    g = load_config(write(tmp_path, "apis: [{id: g, base_url: http://g, openapi: https://g/o.json, "
+                                    "auth: {header: x-project-id, key: '${G_KEY}'}}]")).api_registrations[0]
+    assert g.workspace_key_only == "" and g.api_key == "server-key"

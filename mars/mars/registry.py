@@ -81,6 +81,17 @@ class APIRegistry:
         """APIs that loaded at least one tool."""
         return [a for a, e in self._apis.items() if e.registration.enabled and e.tools]
 
+    def takes_key(self, api_id: str) -> bool:
+        """True for an API called with a key (an auth header or key tiers): a workspace uses it only with its
+        own key (spec 002 amendment: no key is shared between workspaces)."""
+        reg = self.registration(api_id)
+        return bool(reg and (reg.auth_header_name or reg.key_by_tier))
+
+    def needs_workspace_key(self, api_id: str) -> bool:
+        """True for a ready-made API loaded without a server key: only a workspace's own key may call it."""
+        reg = self.registration(api_id)
+        return bool(reg and reg.workspace_key_only)
+
     def registration(self, api_id: str) -> Optional[APIRegistration]:
         """The configured registration of an API, loaded or not."""
         entry = self._apis.get(api_id)

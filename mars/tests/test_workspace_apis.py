@@ -320,7 +320,7 @@ def test_an_unknown_version_gets_409_and_no_model_call(server, monkeypatch):
 def test_a_workspace_uses_its_own_set_only(server, upstream, monkeypatch):
     srv, c = server
     put(c, ready=["midnight"], apis=[weather()])
-    put(c, ws=WS2, ready=["gridscan"], apis=[])
+    put(c, ws=WS2, ready=[{"id": "gridscan", "key": GS_WS_KEY}], apis=[])
     seen = _model(monkeypatch, [
         SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='["weather"]'))]),   # routing
         _reply(tool="weather_getForecast", args=json.dumps({"city": "Galway"})),
@@ -376,6 +376,189 @@ def test_a_workspace_key_for_a_ready_made_api_is_used_for_that_workspace_only(se
     c.post("/api/chat", json={"message": "tip?", "workspace_apis_version": "v1", "api_key": "k"}, headers=H())
     assert sent and sent[0]["x-project-id"] == GS_WS_KEY
     assert srv._agent.registry.get_client("gridscan").calls == []          # not the server's client
+
+
+# --- a ready-made API without a server key (spec 002 amendment) -------------------------------------
+
+@pytest.fixture
+def keyless(server, monkeypatch):
+    """Gridscan loaded without a server key: WS sends its own key, WS2 uses Gridscan without one."""
+    srv, c = server
+    srv._agent.add_api("gridscan", [_tool("gridscan", "getTip", "/tip")], FakeClient("gridscan"),
+                       workspace_key_only="GRIDSCAN_API_KEY", auth_header_name="x-project-id", api_key="")
+    sent = []
+
+    async def fake_send(self, method, url, params, headers, body):
+        sent.append(headers)
+        return httpx.Response(200, json={"tip": 1}, request=httpx.Request(method, url))
+    monkeypatch.setattr(wa.ApiClient, "_send", fake_send)
+    a = put(c, ready=[{"id": "gridscan", "key": GS_WS_KEY}, "midnight"], apis=[])
+    b = put(c, ws=WS2, ready=["gridscan", "midnight"], apis=[])
+    return srv, c, sent, a.json(), b.json()
+
+
+def test_keyless_api_is_used_with_the_workspaces_key_only(keyless, monkeypatch):
+    srv, c, sent, a, b = keyless
+    assert a["loaded"]["gridscan"] == 1 and "gridscan" not in a["unavailable"]
+    assert b["unavailable"]["gridscan"] == "needs this workspace's own key" and "gridscan" not in b["loaded"]
+    seen = _model(monkeypatch, [_reply(tool="gridscan_getTip"), _reply("done")])
+    r = c.post("/api/chat", json={"message": "tip?", "workspace_apis_version": "v1", "api_key": "k"}, headers=H())
+    assert r.status_code == 200 and "gridscan_getTip" in _offered(seen[0])
+    assert [h["x-project-id"] for h in sent] == [GS_WS_KEY]
+    assert srv._agent.registry.get_client("gridscan").calls == []          # the keyless client is never used
+
+
+@pytest.mark.parametrize("ws, version", [(WS2, "v1"), (WS, None)])
+def test_keyless_api_is_never_offered_or_called_without_a_workspace_key(keyless, monkeypatch, ws, version):
+    srv, c, sent, _, _ = keyless
+    seen = _model(monkeypatch, [_reply('["gridscan"]'), _reply(tool="gridscan_getTip"), _reply("none"),
+                                _reply("none")])
+    body = {"message": "what is the current epoch?", "api_key": "k", "session_id": f"s-{ws}-{version}"}
+    if version:
+        body["workspace_apis_version"] = version
+    assert c.post("/api/chat", json=body, headers=H(ws=ws)).status_code == 200
+    assert not any(t.startswith("gridscan_") for p in seen if p.get("tools") for t in _offered(p))
+    assert sent == [] and srv._agent.registry.get_client("gridscan").calls == []
+
+
+def test_keyless_api_direct_calls_need_the_workspaces_key(keyless):
+    srv, c, sent, _, _ = keyless
+    r = c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H())
+    assert r.status_code == 200 and r.json()["success"] and [h["x-project-id"] for h in sent] == [GS_WS_KEY]
+    for headers in (H(ws=WS2), H(ws=None)):
+        r = c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=headers)
+        assert r.status_code == 403 and "own key" in r.json()["detail"]
+    assert len(sent) == 1 and srv._agent.registry.get_client("gridscan").calls == []
+
+
+def test_keyless_api_status(keyless):
+    srv, c, _, _, _ = keyless
+    st = c.get("/api/status", headers=H()).json()
+    assert st["apis"]["gridscan"]["needs_workspace_key"] is True and st["apis"]["gridscan"]["tools"] == 1
+    assert "gridscan" not in st["unavailable"] and "needs_workspace_key" not in st["apis"]["midnight"]
+
+
+def test_a_workspace_never_uses_the_servers_key(server, monkeypatch):
+    """With a server key too: a workspace's direct call uses its own key, and a workspace without one gets
+    nothing (no key is shared between workspaces)."""
+    srv, c = server
+    put(c, ready=[{"id": "gridscan", "key": GS_WS_KEY}], apis=[])
+    sent = []
+
+    async def fake_send(self, method, url, params, headers, body):
+        sent.append(headers)
+        return httpx.Response(200, json={"tip": 1}, request=httpx.Request(method, url))
+    monkeypatch.setattr(wa.ApiClient, "_send", fake_send)
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H()).status_code == 200
+    assert [h["x-project-id"] for h in sent] == [GS_WS_KEY] and srv._agent.registry.get_client("gridscan").calls == []
+    put(c, ws=WS2, ready=["gridscan"], apis=[])
+    r = c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H(ws=WS2))
+    assert r.status_code == 403 and "needs this workspace's own key" in r.json()["detail"]
+    assert srv._agent.registry.get_client("gridscan").calls == []          # never the server's key
+    # Without a workspace (MARS on its own), the server's key is used as before.
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H(ws=None)).status_code == 200
+    assert srv._agent.registry.get_client("gridscan").calls == ["gridscan_getTip"]
+
+
+def test_a_free_api_is_used_only_by_workspaces_that_added_it(server, monkeypatch):
+    srv, c = server
+    put(c, ready=["midnight"], apis=[])
+    put(c, ws=WS2, ready=[], apis=[])
+    assert c.post("/api/tools/midnight_getSchedule/call", json={"arguments": {}}, headers=H()).status_code == 200
+    r = c.post("/api/tools/midnight_getSchedule/call", json={"arguments": {}}, headers=H(ws=WS2))
+    assert r.status_code == 403 and "not one of this workspace's APIs" in r.json()["detail"]
+    _model(monkeypatch, [_reply(tool="midnight_getSchedule"), _reply("done")])
+    c.post("/api/chat", json={"message": "schedule?", "workspace_apis_version": "v1", "api_key": "k"}, headers=H(ws=WS2))
+    assert srv._agent.registry.get_client("midnight").calls == ["midnight_getSchedule"]   # only WS's call
+
+
+def test_without_the_workspaces_set_a_managing_caller_gets_409(server):
+    """After a restart MARS holds no sets: a workspace's direct call, identify or evidence is 409, so the caller
+    sends the set and retries; nothing runs with the server's APIs and keys meanwhile."""
+    srv, c = server
+    for path, body in (("/api/tools/midnight_getSchedule/call", {"arguments": {}}), ("/api/identify", {"text": "ab" * 32}),
+                       ("/api/evidence", {"query": "x"})):
+        r = c.post(path, json=body, headers=H())
+        assert r.status_code == 409 and r.json()["detail"] == "workspace_apis_outdated", path
+    assert srv._agent.registry.get_client("midnight").calls == []
+
+
+def test_evidence_uses_the_workspaces_own_knowledge_base_key(server, monkeypatch):
+    srv, c = server
+    kb = [_tool("bridgebot_kb", "searchHybrid", "/v1/search/hybrid"), _tool("bridgebot_kb", "listEntries", "/v1/entries")]
+    srv._agent.add_api("bridgebot_kb", kb, FakeClient("bridgebot_kb"), enabled=True)
+    put(c, ws=WS2, ready=["midnight"], apis=[])
+    r = c.post("/api/evidence", json={"query": "x"}, headers=H(ws=WS2))
+    assert r.status_code == 503 and "for this workspace" in r.json()["detail"]      # not in WS2's set
+    put(c, ready=[{"id": "bridgebot_kb", "key": "ws-kb-key"}], apis=[])
+    sent = []
+
+    async def fake_send(self, method, url, params, headers, body):
+        sent.append(headers)
+        return httpx.Response(200, json={"data": []}, request=httpx.Request(method, url))
+    monkeypatch.setattr(wa.ApiClient, "_send", fake_send)
+    assert c.post("/api/evidence", json={"query": "x"}, headers=H()).status_code == 200
+    assert sent and all(h["X-API-Key"] == "ws-kb-key" for h in sent)
+    assert srv._agent.registry.get_client("bridgebot_kb").calls == []     # never the server's KB key
+
+
+# --- each workspace's key is checked; unavailable until it passes (spec 002 amendment) ---------------
+
+GOOD, BAD, DOWN = "gs-good-key", "gs-refused-key", "gs-unchecked-key"
+
+
+@pytest.fixture
+def checked(server, monkeypatch):
+    """Gridscan with its auth_check operation; the fake upstream refuses BAD and fails for DOWN."""
+    srv, c = server
+    check_op = srv._agent.registry.registration("gridscan").auth_check
+    tip, block = _tool("gridscan", "getTip", "/tip"), {**_tool("gridscan", check_op, "/blocks/latest"),
+                                                       "name": "gridscan_block_latest"}
+    srv._agent.add_api("gridscan", [tip, block], FakeClient("gridscan"))
+    sent = []
+
+    async def fake_send(self, method, url, params, headers, body):
+        key = headers.get("x-project-id")
+        sent.append((key, url))
+        code = {BAD: 401, DOWN: 503}.get(key, 200)
+        return httpx.Response(code, json={"tip": 1} if code == 200 else {"detail": "no"},
+                              request=httpx.Request(method, url))
+    monkeypatch.setattr(wa.ApiClient, "_send", fake_send)
+    return srv, c, sent
+
+
+def test_a_workspace_key_that_passes_the_check_is_used(checked, monkeypatch):
+    srv, c, sent = checked
+    r = put(c, ready=[{"id": "gridscan", "key": GOOD}], apis=[]).json()
+    assert r["loaded"] == {"gridscan": 2} and r["unavailable"] == {}
+    assert sent == [(GOOD, "https://ada.api.gridscan.io/blocks/latest")]      # one small check call
+
+
+@pytest.mark.parametrize("key, reason", [(BAD, "this workspace's key was refused (HTTP 401)"),
+                                         (DOWN, "this workspace's key couldn't be checked (HTTP 503)")])
+def test_a_key_that_fails_the_check_leaves_the_api_unavailable_with_no_fallback(checked, monkeypatch, key, reason):
+    srv, c, sent = checked
+    r = put(c, ready=[{"id": "gridscan", "key": key}], apis=[]).json()
+    assert r["unavailable"] == {"gridscan": reason} and r["loaded"] == {}
+    seen = _model(monkeypatch, [_reply('["gridscan"]'), _reply(tool="gridscan_getTip"), _reply("none"), _reply("none")])
+    c.post("/api/chat", json={"message": "what is the current epoch?", "workspace_apis_version": "v1", "api_key": "k"},
+           headers=H())
+    assert not any(t.startswith("gridscan_") for p in seen if p.get("tools") for t in _offered(p))
+    d = c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H())
+    assert d.status_code == 403 and reason in d.json()["detail"]
+    assert len(sent) == 1                                                  # only the check
+    assert srv._agent.registry.get_client("gridscan").calls == []          # never the server's key instead
+
+
+def test_workspaces_are_independent_and_a_fixed_key_becomes_available(checked, monkeypatch):
+    srv, c, sent = checked
+    assert put(c, ready=[{"id": "gridscan", "key": BAD}], apis=[]).json()["unavailable"]
+    assert put(c, ws=WS2, ready=[{"id": "gridscan", "key": GOOD}], apis=[]).json()["loaded"] == {"gridscan": 2}
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H(ws=WS2)).status_code == 200
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H()).status_code == 403
+    assert sent[-1][0] == GOOD                                             # WS2's call, with WS2's key
+    assert put(c, version="v2", ready=[{"id": "gridscan", "key": GOOD}], apis=[]).json()["loaded"] == {"gridscan": 2}
+    assert c.post("/api/tools/gridscan_getTip/call", json={"arguments": {}}, headers=H()).status_code == 200
 
 
 def test_a_workspace_knowledge_base_key_keeps_the_workspace_limits(server, monkeypatch):

@@ -116,10 +116,14 @@ class CardanoPlugin(Plugin):
 
     def _chain_get_tool(self, path: str) -> tuple[Any, dict | None]:
         """(client, tool_def) for the chain API's GET endpoint at path, or (None, None) when it isn't loaded."""
+        from mars import workspace_apis
         registry = self.agent.registry
+        client = self.agent.client_for(self.chain_api, workspace_apis.current.get())  # the workspace's own key
+        if client is None:
+            return None, None
         for t in registry.get_tools(self.chain_api):
             if t.get("_path") == path and t.get("_method") == "GET":
-                return registry.get_client(self.chain_api), t
+                return client, t
         return None, None
 
     async def _probe_hash(self, value: str) -> tuple[str | None, str]:

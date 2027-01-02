@@ -55,6 +55,8 @@ class APIRegistration:
 
     # --- Set by the config file loader ---
     unavailable_reason: str = ""         # why this API can't load (e.g. a missing variable); it is then skipped
+    workspace_key_only: str = ""         # the key's missing variable(s): no server key, so only workspaces that send
+                                         # their own key use it (spec 002 amendment)
 
 
 @dataclass

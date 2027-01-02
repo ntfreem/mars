@@ -184,6 +184,9 @@ def _api(where: str, raw: Any, base: Path, env=None) -> APIRegistration:
 
     missing: list = []
     data = _sub({k: v for k, v in raw.items() if k != "id"}, missing, env)
+    key_missing: list = []                          # the variables missing from the key alone
+    raw_auth = raw.get("auth")
+    _sub(raw_auth.get("key") if isinstance(raw_auth, dict) else None, key_missing, env)
     reg = APIRegistration(api_id=api_id, name=str(data.get("name") or api_id),
                           description=str(data.get("description") or ""))
     reg.enabled = _bool(f"{where}.enabled", data["enabled"]) if "enabled" in data else True
@@ -242,6 +245,11 @@ def _api(where: str, raw: Any, base: Path, env=None) -> APIRegistration:
     if reg.key_by_tier and not reg.access:
         raise ConfigError(f"{where}.auth.key_by_tier: needs an access policy (access: workspace_knowledge)")
 
+    if missing and set(missing) <= set(key_missing) and reg.auth_header_name and not reg.key_by_tier \
+            and not reg.access:
+        # Only the key is missing: loaded without one, for workspaces that send their own (spec 002 amendment).
+        reg.workspace_key_only = ", ".join(sorted(set(key_missing)))
+        missing = []
     if missing:
         reg.unavailable_reason = "not configured: " + ", ".join(sorted(set(missing))) + " not set"
     elif not reg.base_url:
